@@ -334,6 +334,14 @@ registration on this toolchain), so no Moonshine latency/WER number is claimed.
 - The WER fixture set is tiny and informal (4 local English clips); it is a
   sanity check, not a broad corpus evaluation.
 
+## Generated with
+
+The port, optimization pass, validation runs, benchmarks, and documentation
+for this session were generated with **DeepSeek V4.1 Flash 1214**
+(`deepseek/deepseek-v4.1-flash-1214`) through
+[OpenRouter](https://openrouter.ai/). For the record, the OpenRouter dashboard
+reports the token cost of this session as **$1.38**.
+
 ## Attribution and license
 
 The model weights are distributed by IBM under Apache-2.0. `program/model/granite_fft.h`
