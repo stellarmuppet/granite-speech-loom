@@ -102,7 +102,7 @@ ln -sfn /home/stella/media-hub-ws/checkpoints/huggingface/ibm-granite/granite-sp
 
 On the dev host use
 `/home/stella/workspace/venvs/hrx-serve/bin/loom-serve`. Registration compiles
-one command program / 46 kernels and is ready in ~0.6 s; the first GPU request
+one command program / 43 kernels and is ready in ~0.6 s; the first GPU request
 activates the 946,249,728 B (902.4 MiB) parameter set (elastic pool; ~106 ms
 observed cold for an 8 s clip including activation). Check `/v1/status` until
 `registration: ready` and `parameters.primary.phase: ready` before sending
@@ -216,19 +216,19 @@ GPU (W7900, 204 W cap, `--pool_backing=elastic --memory_bytes=2gib
 
 | Case | Audio | GPU cold TTFS | GPU warm TTFS p50 / p95 | GPU RTF p50 | WER |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `short_1s` (en) | 1.0 s | 34.8 ms | 8.0 / 8.1 ms | 0.008 | 0.0000 |
-| `med_8s` (en) | 8.0 s | 15.9 ms (fresh 106.2 ms) | 15.0 / 15.5 ms | 0.002 | 0.1000 |
-| `asr_en` (en) | 15.05 s | 35.6 ms | 33.4 / 34.1 ms | 0.002 | 0.0278 |
-| `long_20s` (en) | 20.0 s | 29.2 ms | 28.0 / 29.0 ms | 0.001 | 0.0278 |
+| `short_1s` (en) | 1.0 s | 34.8 ms | 7.7 / 8.1 ms | 0.008 | 0.0000 |
+| `med_8s` (en) | 8.0 s | 15.9 ms (fresh 106.2 ms) | 15.0 / 15.2 ms | 0.002 | 0.1000 |
+| `asr_en` (en) | 15.05 s | 35.6 ms | 32.0 / 32.8 ms | 0.002 | 0.0278 |
+| `long_20s` (en) | 20.0 s | 29.2 ms | 24.1 / 24.5 ms | 0.001 | 0.0278 |
 
 CPU (`--device=task --pool_backing=fixed --workers=8 --preset=cpu`):
 
 | Case | Audio | CPU cold TTFS | CPU warm TTFS p50 | CPU RTF p50 | WER |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `short_1s` (en) | 1.0 s | 180.2 ms | 194.4 ms | 0.194 | 0.0000 |
-| `med_8s` (en) | 8.0 s | 1445.6 ms | 1419.8 ms | 0.177 | 0.1000 |
-| `asr_en` (en) | 15.05 s | 2679.9 ms | 2674.1 ms | 0.178 | 0.0278 |
-| `long_20s` (en) | 20.0 s | 3580.3 ms | 3581.9 ms | 0.179 | 0.0278 |
+| `short_1s` (en) | 1.0 s | 180.2 ms | 177.8 ms | 0.178 | 0.0000 |
+| `med_8s` (en) | 8.0 s | 1436.6 ms | 1424.5 ms | 0.178 | 0.1000 |
+| `asr_en` (en) | 15.05 s | 2689.2 ms | 2698.4 ms | 0.179 | 0.0278 |
+| `long_20s` (en) | 20.0 s | 3659.7 ms | 3639.6 ms | 0.182 | 0.0278 |
 
 Weighted WER across the four cases is **0.0430** on both GPU and CPU. The GPU
 warm TTFS p50/p95 is far inside the 250/500 ms budget at every length. The
@@ -238,17 +238,20 @@ reducing `short_1s` from 31.7/31.8 ms to 8.0/8.1 ms (3.94×) and removing the
 short-clip latency floor. Optimization `sw-gra.12.1` added a compile-time
 N-tiled 32×32 WMMA provider for rows=1024 shapes (72 VGPR/75% occupancy, ~20%
 less logical A+B traffic), cutting isolated Q 40.7→26.7 us and mid_in
-625.8→463.9 us; full serving `long_20s` measured 28.0/29.0 ms (alternating A/B
-~5% better) with med/asr within variance. Earlier baseline numbers and full
-roofline analysis are in `docs/roofline-optimization.md`. The CPU path is a
-portable vectorized task-device path (~0.18 RTF, about 5.5× faster than real
-time).
+625.8→463.9 us; full serving `long_20s` improved ~5% in alternating A/B.
+Optimization `sw-gra.12.3` fused block relative-position attention (four query
+tokens/head per workgroup, Q/probabilities in registers/2 KiB LDS, shared
+K/V, BF16x4 loads), cutting isolated attention 450.2→71.9 us (6.3×) and full
+serving A/B med 16.36→14.50 ms, asr 34.99→31.64 ms, long 29.85→24.29 ms; WER
+stayed 0.0430. Earlier baseline numbers and full roofline analysis are in
+`docs/roofline-optimization.md`. The CPU path is a portable vectorized
+task-device path (~0.18 RTF, about 5.5× faster than real time).
 
 Memory/status (GPU, elastic 2 GiB pool): parameters reserved/committed
 `946,249,728` B (902.4 MiB); pool retained reserved `1,026,088,960` B,
 committed and peak `1,080,467,456` B (~1.01 GiB); workspace committed
 ~79.8 MiB (fresh) to ~84.1 MiB (full suite). Registration cold prepare
-~0.62 s; compilation event: 1 command, 46 kernels, 0 warnings, 0 errors.
+~0.62 s; compilation event: 1 command, 43 kernels, 0 warnings, 0 errors.
 CPU fixed backing: active parameters 946,249,728 B + ~80 MiB workspace;
 registration ~0.60 s. Kernel-level timings sit in `docs/porting-notes.md`.
 
@@ -256,20 +259,26 @@ registration ~0.60 s. Kernel-level timings sit in `docs/porting-notes.md`.
 
 Idle-GPU `dispatch_complete` numbers from `test/run_loom_bench.py
 --measure=dispatch_complete --batch-size=32 --max-batches=50` (10/10
-correctness checks passed; 375-token production shapes, 30 s fbank):
+correctness checks passed; 375-token production shapes, 30 s fbank, plus
+12-token small-M cases):
 
 | Kernel | Workload | p50 | p90 |
 | --- | --- | ---: | ---: |
-| `granite_fbank_power` | 3000 frames / 30 s | 2928.6 µs | 2936.2 µs |
-| `granite_layernorm` | 375 tokens × 1024 | 4.4 µs | 5.7 µs |
-| `granite_attn_weights` | 375 tokens, 8 heads | 258.1 µs | 263.4 µs |
-| `granite_attn_values` | 375 tokens, 8 heads | 190.0 µs | 195.7 µs |
-| `bench_linear_ff1` | 375 tokens, 1024→4096 SiLU | 147.0 µs | 147.6 µs |
-| `bench_linear_q` | 375 tokens, 1024→1024 | 41.8 µs | 42.1 µs |
-| `bench_linear_ctc` | 375 tokens, 1024→16384 | 512.9 µs | 536.2 µs |
-| `granite_glu` | 375 tokens, 4096→2048 | 8.7 µs | 8.9 µs |
-| `granite_softmax_vocab` | 375 × 16384 | 256.7 µs | 257.3 µs |
-| `granite_ctc_argmax` | 375 × 16384 | 143.7 µs | 144.4 µs |
+| `granite_fbank_power` | 3000 frames / 30 s | 2928.9 µs | 2941.2 µs |
+| `granite_layernorm` | 375 tokens × 1024 | 4.3 µs | 6.0 µs |
+| `granite_attn_weights` (oracle) | 375 tokens, 8 heads | 259.2 µs | 265.0 µs |
+| `granite_attn_values` (oracle) | 375 tokens, 8 heads | 192.0 µs | 195.8 µs |
+| `granite_attn_fused` | 375 tokens, 8 heads | **71.9 µs** | 73.3 µs |
+| `bench_linear_ff1` | 375 tokens, 1024→4096 SiLU | 147.4 µs | 149.0 µs |
+| `bench_linear_mid_in` | 375 tokens, 16384→1024 resid | 465.3 µs | 468.1 µs |
+| `bench_linear_q` | 375 tokens, 1024→1024 | 25.9 µs | 26.3 µs |
+| `bench_linear_ctc` | 375 tokens, 1024→16384 | 519.4 µs | 543.3 µs |
+| `bench_linear_ff1_12` | 12 tokens, 1024→4096 SiLU | 14.7 µs | 14.8 µs |
+| `bench_linear_q_12` | 12 tokens, 1024→1024 | 9.3 µs | 9.4 µs |
+| `bench_ctc_head_12` | 12 tokens, 1024→16384 | 142.0 µs | 146.4 µs |
+| `granite_glu` | 375 tokens, 4096→2048 | 8.6 µs | 8.7 µs |
+| `granite_softmax_vocab` | 375 × 16384 | 257.3 µs | 257.8 µs |
+| `granite_ctc_argmax` | 375 × 16384 | 143.8 µs | 144.3 µs |
 
 These are single-dispatch microbenchmarks, not serving numbers. Full compile
 reports (gfx11 and x86:avx2, 0 errors/0 warnings), unit/sanitizer results, and
@@ -283,11 +292,11 @@ current optimized wave-1 package) for overlapping fixtures:
 
 | Model | Weights | Languages | `med_8s` TTFS p50 (GPU) | `long_20s` TTFS p50 (GPU) | CPU RTF `med_8s` / `long_20s` | `med_8s` / `long_20s` WER |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Granite Speech 5.0 470M TurboCTC | 0.95 GB | 7 (+ no Chinese) | 15.7 ms | 30.0 ms | 0.177 / 0.179 | 0.1000 / 0.0278 |
+| Granite Speech 5.0 470M TurboCTC | 0.95 GB | 7 (+ no Chinese) | 15.0 ms | 24.1 ms | 0.178 / 0.182 | 0.1000 / 0.0278 |
 | Qwen3-ASR-1.7B (optimized wave-1) | 4.08 GB | 52 + language ID | 232.2 ms | 423.6 ms | 1.902 / 1.722 | 0.0500 / 0.0278 |
 | Moonshine Streaming Tiny | ~0.1–0.2 GB | English | not re-measured | not re-measured | not re-measured | not re-measured |
 
-Granite is ~14× lower GPU TTFS and ~10× lower CPU RTF than Qwen3-ASR on the
+Granite is ~15×/18× lower GPU TTFS (`med_8s`/`long_20s`) and ~10× lower CPU RTF than Qwen3-ASR on the
 overlapping 8 s/20 s fixtures at ~4.3× smaller weight footprint, with slightly
 higher WER on `med_8s` (filler `hm`/`mhm` vs `Hmm.`, `in` vs `and`) and equal
 WER on `long_20s`; Qwen covers 52 languages including Chinese and language
@@ -309,8 +318,8 @@ registration on this toolchain), so no Moonshine latency/WER number is claimed.
 - Native BF16 weights/activations are preserved (F32 BatchNorm/LayerNorm/
   softmax/accumulations as in the checkpoint); no quantization in v0.
 - BF16 near-tie filler/punctuation differences occur between GPU, CPU, and
-  the float/BF16 HF reference (e.g. GPU `mhm` vs CPU `hm` for `Hmm.`, extra
-  trailing period); weighted WER matches on both targets (0.0430).
+  the float/BF16 HF reference (e.g. `hm`/`mhm` for `Hmm.`, extra trailing
+  period); weighted WER matches on both targets (0.0430).
 - CPU `x86:avx2` is validated; `x86:scalar` remains blocked by compiler gap
   `LOWERING/034` (documented in `docs/porting-notes.md`; same accepted
   exception as Qwen3-ASR). CPU access sanitizer is not supported by the task

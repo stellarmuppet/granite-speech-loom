@@ -261,10 +261,9 @@ void granite_encode(
     loom::kernel::launch<granite_cmd_qkv_t0>(
         work, normed_const, loom::command::base(v_w),
         loom::command::base(v_w), loom::command::base(v_w), v_buf);
-    loom::kernel::launch<granite_cmd_attn_w_t0>(
-        work, q_buf, k_buf, loom::command::base(rel_w), attn_weights);
-    loom::kernel::launch<granite_cmd_attn_v_t0>(
-        work, loom::buffer::cast<const float>(attn_weights), v_buf, q_buf);
+    loom::kernel::launch<granite_cmd_attn_t0>(
+        work, q_buf, k_buf, loom::command::base(rel_w), attn_weights, v_buf,
+        q_buf);
     loom::kernel::launch<granite_cmd_oproj_t0>(
         work, loom::buffer::cast<const BFloat>(q_buf),
         loom::command::base(o_w), loom::command::base(o_b), hidden_const,
@@ -424,10 +423,9 @@ void granite_encode(
     loom::kernel::launch<granite_cmd_qkv_t1>(
         work, normed_const, loom::command::base(v_w),
         loom::command::base(v_w), loom::command::base(v_w), v_buf);
-    loom::kernel::launch<granite_cmd_attn_w_t1>(
-        work, q_buf, k_buf, loom::command::base(rel_w), attn_weights);
-    loom::kernel::launch<granite_cmd_attn_v_t1>(
-        work, loom::buffer::cast<const float>(attn_weights), v_buf, q_buf);
+    loom::kernel::launch<granite_cmd_attn_t1>(
+        work, q_buf, k_buf, loom::command::base(rel_w), attn_weights, v_buf,
+        q_buf);
     loom::kernel::launch<granite_cmd_oproj_t1>(
         work, loom::buffer::cast<const BFloat>(q_buf),
         loom::command::base(o_w), loom::command::base(o_b), hidden_const,
@@ -601,10 +599,9 @@ void granite_encode(
     loom::kernel::launch<granite_cmd_qkv_t2>(
         work, normed_const, loom::command::base(v_w),
         loom::command::base(v_w), loom::command::base(v_w), v_buf);
-    loom::kernel::launch<granite_cmd_attn_w_t2>(
-        work, q_buf, k_buf, loom::command::base(rel_w), attn_weights);
-    loom::kernel::launch<granite_cmd_attn_v_t2>(
-        work, loom::buffer::cast<const float>(attn_weights), v_buf, q_buf);
+    loom::kernel::launch<granite_cmd_attn_t2>(
+        work, q_buf, k_buf, loom::command::base(rel_w), attn_weights, v_buf,
+        q_buf);
     loom::kernel::launch<granite_cmd_oproj_t2>(
         work, loom::buffer::cast<const BFloat>(q_buf),
         loom::command::base(o_w), loom::command::base(o_b), hidden_const,

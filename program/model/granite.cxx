@@ -1332,6 +1332,366 @@ void granite_attn_values(loom::type::buffer<const float> weights,
   attn_values_body(weights, v, output, tokens);
 }
 
+// --- gfx11 fused block relative-position attention ----------------------
+//
+// A workgroup handles up to 4 query tokens of one head in the same 128-token
+// block. Q stays in registers, probabilities live in a 2 KiB workgroup bank,
+// and K/V are shared across the query tile; the global weights buffer is only
+// used by the portable fallback oracle path.
+
+[[loom::inline]] void attn_softmax_slice(
+    loom::type::view<loom::type::shape<loom::type::dynamic>, float> probs,
+    Index qt, Index len) {
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  float local_max = -1.0e30f;
+  for (Index idx = lane; idx < len; idx = idx + lanes) {
+    loom::assume(loom::predicate::range(idx, 0, 127));
+    Index si = qt * Index{128} + idx;
+    loom::assume(loom::predicate::range(si, 0, 511));
+    float s = loom::view::load(probs, si);
+    local_max = s > local_max ? s : local_max;
+  }
+  float max_score = loom::kernel::workgroup::reduce::maxnumf(local_max);
+  float local_sum = 0.0f;
+  for (Index idx = lane; idx < len; idx = idx + lanes) {
+    loom::assume(loom::predicate::range(idx, 0, 127));
+    Index si = qt * Index{128} + idx;
+    loom::assume(loom::predicate::range(si, 0, 511));
+    float s = loom::view::load(probs, si);
+    float e = loom::scalar::approximate::expf(s - max_score);
+    loom::view::store(e, probs, si);
+    local_sum = local_sum + e;
+  }
+  float sum_exp = loom::kernel::workgroup::reduce::addf(local_sum);
+  float inv_sum = 1.0f / sum_exp;
+  for (Index idx = lane; idx < len; idx = idx + lanes) {
+    loom::assume(loom::predicate::range(idx, 0, 127));
+    Index si = qt * Index{128} + idx;
+    loom::assume(loom::predicate::range(si, 0, 511));
+    float e = loom::view::load(probs, si);
+    loom::view::store(bf16_round(e * inv_sum), probs, si);
+  }
+}
+
+[[loom::inline]] void attn_fused_body(
+    loom::type::buffer<const BFloat> q,
+    loom::type::buffer<const BFloat> k,
+    loom::type::buffer<const BFloat> rel,
+    loom::type::buffer<const BFloat> v,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::assume(loom::predicate::range(tokens, 1, kMaxStackedFrames));
+  auto qv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      q, loom::type::indices{tokens});
+  auto kv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      k, loom::type::indices{tokens});
+  auto vv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      v, loom::type::indices{tokens});
+  auto rv = loom::buffer::view<kRelPosRows, kHeadDim>(rel, {});
+  auto ov = loom::buffer::view<loom::type::dynamic, kHidden>(
+      output, loom::type::indices{tokens});
+  auto* probs_ptr =
+      loom::buffer::alloca<float, loom::memory_space::workgroup, 16>(
+          Index{512});
+  auto probs = loom::buffer::view<loom::type::dynamic>(
+      probs_ptr, loom::type::indices{Index{512}});
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  Index grid_groups = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index full_blocks = tokens / Index{128};
+  Index tail_len = tokens - full_blocks * Index{128};
+  Index tail_tiles = (tail_len + Index{3}) / Index{4};
+  Index full_tasks = full_blocks * Index{256};
+  Index total = full_tasks + tail_tiles * Index{kHeads};
+  Index d_off = lane * Index{4};
+  loom::assume(loom::predicate::range(d_off, 0, 124));
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + grid_groups) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index block_start = Index{0};
+    Index len = Index{0};
+    Index q_tile = Index{0};
+    Index head = Index{0};
+    if (task < full_tasks) {
+      Index block_index = task / Index{256};
+      Index rem = task - block_index * Index{256};
+      q_tile = rem / Index{8};
+      head = rem - q_tile * Index{8};
+      block_start = block_index * Index{128};
+      len = Index{128};
+    } else {
+      Index rem = task - full_tasks;
+      q_tile = rem / Index{8};
+      head = rem - q_tile * Index{8};
+      block_start = full_blocks * Index{128};
+      len = tail_len;
+    }
+    loom::assume(loom::predicate::range(len, 1, 128));
+    loom::assume(loom::predicate::range(q_tile, 0, 31));
+    loom::assume(loom::predicate::range(head, 0, 7));
+    Index channel = head * Index{kHeadDim} + d_off;
+    loom::assume(loom::predicate::range(channel, 0, 1020));
+    Index tok_start = block_start + q_tile * Index{4};
+    Index block_end = block_start + len;
+    Index last_tok = block_end - Index{1};
+    Index t0 = loom::index::min(tok_start, last_tok);
+    Index t1 = loom::index::min(tok_start + Index{1}, last_tok);
+    Index t2 = loom::index::min(tok_start + Index{2}, last_tok);
+    Index t3 = loom::index::min(tok_start + Index{3}, last_tok);
+    loom::assume(loom::predicate::lt(t0, tokens));
+    loom::assume(loom::predicate::lt(t1, tokens));
+    loom::assume(loom::predicate::lt(t2, tokens));
+    loom::assume(loom::predicate::lt(t3, tokens));
+    Float4 q0 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+        qv, loom::type::indices{t0, channel}));
+    Float4 q1 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+        qv, loom::type::indices{t1, channel}));
+    Float4 q2 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+        qv, loom::type::indices{t2, channel}));
+    Float4 q3 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+        qv, loom::type::indices{t3, channel}));
+    Index local0 = t0 - block_start;
+    Index local1 = t1 - block_start;
+    Index local2 = t2 - block_start;
+    Index local3 = t3 - block_start;
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, 127));
+      Index key = block_start + idx;
+      loom::assume(loom::predicate::lt(key, tokens));
+      Float4 kf = loom::convert<Float4>(loom::vector::load<BFloat4>(
+          kv, loom::type::indices{key, channel}));
+      Index rrow0 = Index{kMaxPositionEmbeddings} + local0 - idx;
+      Index rrow1 = Index{kMaxPositionEmbeddings} + local1 - idx;
+      Index rrow2 = Index{kMaxPositionEmbeddings} + local2 - idx;
+      Index rrow3 = Index{kMaxPositionEmbeddings} + local3 - idx;
+      loom::assume(loom::predicate::range(rrow0, 0, kRelPosRows - 1));
+      loom::assume(loom::predicate::range(rrow1, 0, kRelPosRows - 1));
+      loom::assume(loom::predicate::range(rrow2, 0, kRelPosRows - 1));
+      loom::assume(loom::predicate::range(rrow3, 0, kRelPosRows - 1));
+      Float4 rf0 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+          rv, loom::type::indices{rrow0, d_off}));
+      Float4 rf1 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+          rv, loom::type::indices{rrow1, d_off}));
+      Float4 rf2 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+          rv, loom::type::indices{rrow2, d_off}));
+      Float4 rf3 = loom::convert<Float4>(loom::vector::load<BFloat4>(
+          rv, loom::type::indices{rrow3, d_off}));
+      float p0 = loom::vector::reduce::addf(q0 * (kf + rf0), 0.0f);
+      float p1 = loom::vector::reduce::addf(q1 * (kf + rf1), 0.0f);
+      float p2 = loom::vector::reduce::addf(q2 * (kf + rf2), 0.0f);
+      float p3 = loom::vector::reduce::addf(q3 * (kf + rf3), 0.0f);
+      float s0 = loom::kernel::workgroup::reduce::addf(p0) * kHeadScale;
+      float s1 = loom::kernel::workgroup::reduce::addf(p1) * kHeadScale;
+      float s2 = loom::kernel::workgroup::reduce::addf(p2) * kHeadScale;
+      float s3 = loom::kernel::workgroup::reduce::addf(p3) * kHeadScale;
+      if (lane == Index{0}) {
+        loom::view::store(s0, probs, idx);
+        loom::view::store(s1, probs, Index{128} + idx);
+        loom::view::store(s2, probs, Index{256} + idx);
+        loom::view::store(s3, probs, Index{384} + idx);
+      }
+    }
+    loom::kernel::workgroup::barrier();
+    attn_softmax_slice(probs, Index{0}, len);
+    attn_softmax_slice(probs, Index{1}, len);
+    attn_softmax_slice(probs, Index{2}, len);
+    attn_softmax_slice(probs, Index{3}, len);
+    loom::kernel::workgroup::barrier();
+    Float4 acc0 = {0.0f, 0.0f, 0.0f, 0.0f};
+    Float4 acc1 = {0.0f, 0.0f, 0.0f, 0.0f};
+    Float4 acc2 = {0.0f, 0.0f, 0.0f, 0.0f};
+    Float4 acc3 = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, 127));
+      Index key = block_start + idx;
+      loom::assume(loom::predicate::lt(key, tokens));
+      Float4 vf = loom::convert<Float4>(loom::vector::load<BFloat4>(
+          vv, loom::type::indices{key, channel}));
+      float w0 = loom::view::load(probs, idx);
+      float w1 = loom::view::load(probs, Index{128} + idx);
+      float w2 = loom::view::load(probs, Index{256} + idx);
+      float w3 = loom::view::load(probs, Index{384} + idx);
+      Float4 wv0 = w0;
+      Float4 wv1 = w1;
+      Float4 wv2 = w2;
+      Float4 wv3 = w3;
+      acc0 = loom::vector::fmaf(wv0, vf, acc0);
+      acc1 = loom::vector::fmaf(wv1, vf, acc1);
+      acc2 = loom::vector::fmaf(wv2, vf, acc2);
+      acc3 = loom::vector::fmaf(wv3, vf, acc3);
+    }
+    loom::assume(loom::predicate::lt(tok_start, tokens));
+    loom::vector::store(loom::convert<BFloat4>(acc0), ov,
+                        loom::type::indices{tok_start, channel});
+    Index ts1 = tok_start + Index{1};
+    Index ts2 = tok_start + Index{2};
+    Index ts3 = tok_start + Index{3};
+    if (ts1 < block_end) {
+      loom::assume(loom::predicate::lt(ts1, tokens));
+      loom::vector::store(loom::convert<BFloat4>(acc1), ov,
+                          loom::type::indices{ts1, channel});
+    }
+    if (ts2 < block_end) {
+      loom::assume(loom::predicate::lt(ts2, tokens));
+      loom::vector::store(loom::convert<BFloat4>(acc2), ov,
+                          loom::type::indices{ts2, channel});
+    }
+    if (ts3 < block_end) {
+      loom::assume(loom::predicate::lt(ts3, tokens));
+      loom::vector::store(loom::convert<BFloat4>(acc3), ov,
+                          loom::type::indices{ts3, channel});
+    }
+    loom::kernel::workgroup::barrier();
+  }
+}
+
+[[loom::inline]] void attn_portable_fused_body(
+    loom::type::buffer<const BFloat> q,
+    loom::type::buffer<const BFloat> k,
+    loom::type::buffer<const BFloat> rel,
+    loom::type::buffer<float> weights,
+    loom::type::buffer<const BFloat> v,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::assume(loom::predicate::range(tokens, 1, kMaxStackedFrames));
+  auto qv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      q, loom::type::indices{tokens});
+  auto kv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      k, loom::type::indices{tokens});
+  auto rv = loom::buffer::view<kRelPosRows, kHeadDim>(rel, {});
+  auto vv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      v, loom::type::indices{tokens});
+  auto ov = loom::buffer::view<loom::type::dynamic, kHidden>(
+      output, loom::type::indices{tokens});
+  auto wv = loom::buffer::view<loom::type::dynamic, kHeads, kContextSize>(
+      weights, loom::type::indices{tokens});
+  Index total = tokens * Index{kHeads};
+  Index stride = grid_stride();
+  for (Index task = grid_index(); task < total; task = task + stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index token = task / Index{kHeads};
+    Index head = task - token * Index{kHeads};
+    loom::assume(loom::predicate::lt(token, tokens));
+    loom::assume(loom::predicate::range(head, 0, kHeads - 1));
+    Index block_start =
+        (token / Index{kContextSize}) * Index{kContextSize};
+    Index block_end =
+        loom::index::min(block_start + Index{kContextSize}, tokens);
+    Index len = block_end - block_start;
+    Index local = token - block_start;
+    loom::assume(loom::predicate::range(len, 1, kContextSize));
+    Index head_base = head * Index{kHeadDim};
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      Index key = block_start + idx;
+      loom::assume(loom::predicate::lt(key, tokens));
+      Index rel_row = Index{kMaxPositionEmbeddings} + local - idx;
+      loom::assume(loom::predicate::range(rel_row, 0, kRelPosRows - 1));
+      float dot_k = 0.0f;
+      float dot_r = 0.0f;
+      for (Index d = Index{0}; d < Index{kHeadDim}; d = d + Index{1}) {
+        loom::assume(loom::predicate::range(d, 0, kHeadDim - 1));
+        Index channel = head_base + d;
+        loom::assume(loom::predicate::range(channel, 0, kHidden - 1));
+        float qval = static_cast<float>(loom::view::load(qv, token, channel));
+        float kval = static_cast<float>(loom::view::load(kv, key, channel));
+        float rval = static_cast<float>(loom::view::load(rv, rel_row, d));
+        dot_k = dot_k + qval * kval;
+        dot_r = dot_r + qval * rval;
+      }
+      loom::view::store((dot_k + dot_r) * kHeadScale, wv, token, head, idx);
+    }
+    float max_score = -1.0e30f;
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      float s = loom::view::load(wv, token, head, idx);
+      max_score = s > max_score ? s : max_score;
+    }
+    float sum_exp = 0.0f;
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      float s = loom::view::load(wv, token, head, idx);
+      float e = loom::scalar::approximate::expf(s - max_score);
+      loom::view::store(e, wv, token, head, idx);
+      sum_exp = sum_exp + e;
+    }
+    float inv_sum = 1.0f / sum_exp;
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      float e = loom::view::load(wv, token, head, idx);
+      loom::view::store(bf16_round(e * inv_sum), wv, token, head, idx);
+    }
+    for (Index d = Index{0}; d < Index{kHeadDim}; d = d + Index{1}) {
+      loom::assume(loom::predicate::range(d, 0, kHeadDim - 1));
+      Index channel = head_base + d;
+      loom::assume(loom::predicate::range(channel, 0, kHidden - 1));
+      float acc = 0.0f;
+      for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+        loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+        Index key = block_start + idx;
+        loom::assume(loom::predicate::lt(key, tokens));
+        float p = loom::view::load(wv, token, head, idx);
+        float vval = static_cast<float>(loom::view::load(vv, key, channel));
+        acc = acc + p * vval;
+      }
+      loom::view::store(static_cast<BFloat>(bf16_round(acc)), ov, token,
+                        channel);
+    }
+  }
+}
+
+LOOM_DEVICE LOOM_TEMPLATE_DECL("granite.attn")
+void granite_attn_impl(loom::type::buffer<const BFloat> q,
+                       loom::type::buffer<const BFloat> k,
+                       loom::type::buffer<const BFloat> rel,
+                       loom::type::buffer<float> weights,
+                       loom::type::buffer<const BFloat> v,
+                       loom::type::buffer<BFloat> output, Index tokens);
+
+LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_attn_impl)
+[[loom::priority(1)]]
+void granite_attn_fallback(loom::type::buffer<const BFloat> q,
+                           loom::type::buffer<const BFloat> k,
+                           loom::type::buffer<const BFloat> rel,
+                           loom::type::buffer<float> weights,
+                           loom::type::buffer<const BFloat> v,
+                           loom::type::buffer<BFloat> output, Index tokens) {
+  attn_portable_fused_body(q, k, rel, weights, v, output, tokens);
+}
+
+LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_attn_impl)
+[[loom::target(granite_gfx11_target), loom::priority(20)]]
+void granite_attn_wave32(loom::type::buffer<const BFloat> q,
+                         loom::type::buffer<const BFloat> k,
+                         loom::type::buffer<const BFloat> rel,
+                         loom::type::buffer<float> weights,
+                         loom::type::buffer<const BFloat> v,
+                         loom::type::buffer<BFloat> output, Index tokens)
+    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  (void)weights;
+  attn_fused_body(q, k, rel, v, output, tokens);
+}
+
+[[loom::inline]] void attn_stage_body(
+    loom::type::buffer<const BFloat> q,
+    loom::type::buffer<const BFloat> k,
+    loom::type::buffer<const BFloat> rel,
+    loom::type::buffer<float> weights,
+    loom::type::buffer<const BFloat> v,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::template_apply<granite_attn_impl>(q, k, rel, weights, v, output,
+                                          tokens);
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_attn_fused")]]
+void granite_attn_fused(loom::type::buffer<const BFloat> q,
+                        loom::type::buffer<const BFloat> k,
+                        loom::type::buffer<const BFloat> rel,
+                        loom::type::buffer<float> weights,
+                        loom::type::buffer<const BFloat> v,
+                        loom::type::buffer<BFloat> output, Index tokens) {
+  attn_stage_body(q, k, rel, weights, v, output, tokens);
+}
+
 // --- Convolution module kernels -----------------------------------------
 
 [[loom::inline]] void glu_body(loom::type::buffer<const BFloat> input,
@@ -1670,34 +2030,22 @@ GRANITE_DEFINE_CMD_LN(granite_cmd_ln_t0, "granite_cmd_ln_t0", kWorkSeqT)
 GRANITE_DEFINE_CMD_LN(granite_cmd_ln_t1, "granite_cmd_ln_t1", kWorkSeqT0)
 GRANITE_DEFINE_CMD_LN(granite_cmd_ln_t2, "granite_cmd_ln_t2", kWorkSeqT1)
 
-#define GRANITE_DEFINE_CMD_ATTN(NAME_W, SYM_W, NAME_V, SYM_V, WORD)         \
-  [[loom::kernel(config_cmd), loom::symbol(SYM_W)]]                         \
-  void NAME_W(loom::type::buffer<unsigned char> work,                       \
-              loom::type::buffer<const BFloat> q,                           \
-              loom::type::buffer<const BFloat> k,                           \
-              loom::type::buffer<const BFloat> rel,                         \
-              loom::type::buffer<float> weights) {                          \
-    attn_weights_body(q, k, rel, weights,                                   \
-                      loom::index::cast(work_word(work, WORD)));            \
-  }                                                                         \
-  [[loom::kernel(config_cmd), loom::symbol(SYM_V)]]                         \
-  void NAME_V(loom::type::buffer<unsigned char> work,                       \
-              loom::type::buffer<const float> weights,                      \
-              loom::type::buffer<const BFloat> v,                           \
-              loom::type::buffer<BFloat> output) {                          \
-    attn_values_body(weights, v, output,                                    \
-                     loom::index::cast(work_word(work, WORD)));             \
+#define GRANITE_DEFINE_CMD_ATTN(NAME, SYM, WORD)                            \
+  [[loom::kernel(config_cmd), loom::symbol(SYM)]]                           \
+  void NAME(loom::type::buffer<unsigned char> work,                         \
+            loom::type::buffer<const BFloat> q,                             \
+            loom::type::buffer<const BFloat> k,                             \
+            loom::type::buffer<const BFloat> rel,                           \
+            loom::type::buffer<float> weights,                              \
+            loom::type::buffer<const BFloat> v,                             \
+            loom::type::buffer<BFloat> output) {                            \
+    attn_stage_body(q, k, rel, weights, v, output,                          \
+                    loom::index::cast(work_word(work, WORD)));              \
   }
 
-GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_w_t0, "granite_cmd_attn_w_t0",
-                        granite_cmd_attn_v_t0, "granite_cmd_attn_v_t0",
-                        kWorkSeqT)
-GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_w_t1, "granite_cmd_attn_w_t1",
-                        granite_cmd_attn_v_t1, "granite_cmd_attn_v_t1",
-                        kWorkSeqT0)
-GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_w_t2, "granite_cmd_attn_w_t2",
-                        granite_cmd_attn_v_t2, "granite_cmd_attn_v_t2",
-                        kWorkSeqT1)
+GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_t0, "granite_cmd_attn_t0", kWorkSeqT)
+GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_t1, "granite_cmd_attn_t1", kWorkSeqT0)
+GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_t2, "granite_cmd_attn_t2", kWorkSeqT1)
 
 #define GRANITE_DEFINE_CMD_GLU(NAME, SYM, WORD)                              \
   [[loom::kernel(config_cmd), loom::symbol(SYM)]]                           \

@@ -5,6 +5,7 @@ kernel.decl @granite_fbank_power(%frames: index) launch(%pcm: buffer, %tables: b
 kernel.decl @granite_layernorm(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
 kernel.decl @granite_attn_weights(%tokens: index) launch(%q: buffer, %k: buffer, %rel: buffer, %weights: buffer, %tokens: index)
 kernel.decl @granite_attn_values(%tokens: index) launch(%weights: buffer, %v: buffer, %output: buffer, %tokens: index)
+kernel.decl @bench_attn_fused(%tokens: index) launch(%q: buffer, %k: buffer, %rel: buffer, %weights: buffer, %v: buffer, %output: buffer, %tokens: index)
 kernel.decl @bench_linear_ff1(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @bench_linear_q(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @bench_linear_mid_in(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
@@ -50,6 +51,18 @@ check.case public @bench_enc_attn_values {
   %v = check.generate.fill value(0.1) : tensor<375x1024xbf16>
   %output = check.generate.fill value(0.0) : tensor<375x1024xbf16>
   kernel.launch @granite_attn_values[%tokens](%weights, %v, %output, %tokens) : [index](tensor<375x8x128xf32>, tensor<375x1024xbf16>, tensor<375x1024xbf16>, index)
+  check.return
+}
+
+check.case public @bench_enc_attn_fused {
+  %tokens = check.literal value(375) : index
+  %q = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %k = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %rel = check.generate.fill value(0.01) : tensor<1025x128xbf16>
+  %weights = check.generate.fill value(0.0) : tensor<375x8x128xf32>
+  %v = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %output = check.generate.fill value(0.0) : tensor<375x1024xbf16>
+  kernel.launch @bench_attn_fused[%tokens](%q, %k, %rel, %weights, %v, %output, %tokens) : [index](tensor<375x1024xbf16>, tensor<375x1024xbf16>, tensor<1025x128xbf16>, tensor<375x8x128xf32>, tensor<375x1024xbf16>, tensor<375x1024xbf16>, index)
   check.return
 }
 
@@ -150,6 +163,7 @@ check.benchmark<@bench_fbank_power> @fbank_power_30s
 check.benchmark<@bench_enc_layernorm> @enc_layernorm_375
 check.benchmark<@bench_enc_attn_weights> @enc_attn_weights_375
 check.benchmark<@bench_enc_attn_values> @enc_attn_values_375
+check.benchmark<@bench_enc_attn_fused> @enc_attn_fused_375
 check.benchmark<@bench_enc_ff1> @enc_ff1_375
 check.benchmark<@bench_enc_mid_in> @mid_in_375
 check.benchmark<@bench_enc_q> @enc_q_375

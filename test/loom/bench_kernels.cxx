@@ -45,3 +45,13 @@ void bench_linear_ctc(loom::type::buffer<const BFloat> input,
                       loom::type::buffer<BFloat> output, Index tokens) {
   linear_body<16384, 1024, true, 0>(input, weight, bias, aux, output, tokens);
 }
+
+[[loom::kernel(bench_config_linear), loom::symbol("bench_attn_fused")]]
+void bench_attn_fused(loom::type::buffer<const BFloat> q,
+                      loom::type::buffer<const BFloat> k,
+                      loom::type::buffer<const BFloat> rel,
+                      loom::type::buffer<float> weights,
+                      loom::type::buffer<const BFloat> v,
+                      loom::type::buffer<BFloat> output, Index tokens) {
+  attn_stage_body(q, k, rel, weights, v, output, tokens);
+}

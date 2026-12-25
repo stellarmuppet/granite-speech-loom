@@ -44,6 +44,26 @@ Implemented so far:
     (plain + in-place scaled, 70-token tail overlap): unit 13 cases pass
     x86:avx2 + gfx11 + GPU access sanitizer; compile reports 118/118 OK,
     0 warnings/errors.
+- **#3 fused block relative-position attention (done, `sw-gra.12.3`)**: one
+  gfx11 kernel per attention stage (`granite_attn_fused` / command attention
+  kernels) replaces the separate weights + values kernels. Workgroup handles a
+  4-query-token tile of one head in a 128-token block: Q and probability
+  scratch live in registers / a 2 KiB LDS bank, K/R/V use 64-bit BF16x4 loads,
+  scores combine `q*(k+r)` with one reduction per query/key, softmax rounds
+  probabilities to BF16 in LDS, values accumulate F32 with a shared V load.
+  Portable `x86:avx2` fallback is a single-lane-per-task fused body matching
+  the same contract without workgroup memory/barriers; existing
+  `granite_attn_weights`/`values` remain as oracle/bench. Isolated 375-token
+  p50: fused **71.9 µs** vs 258.2 + 192.0 = 450.2 µs (6.3×). Full serving
+  final (`warm-repeats 5`, `.tmp/bench_gpu_opt3.json`): short_1s 7.74/8.06 ms,
+  med_8s 15.00/15.24 ms, asr_en 31.97/32.83 ms, long_20s 24.08/24.54 ms
+  (p50/p95); weighted WER 0.0430 unchanged. Alternating A/B (3×2 cycles,
+  warm 10) vs `sw-gra.12.1`: short 7.94→7.81 ms, med 16.36→14.50 ms,
+  asr 34.99→31.64 ms, long 29.85→24.29 ms (-18.6%). CPU (`--warm-repeats 1`)
+  WER 0.0430, RTF 0.178–0.182 (portable fused fallback); 57 kernel roots ×
+  gfx11+x86:avx2 = 114 compile reports OK, 0 warnings/errors; registration 1
+  command / 43 kernels; unit 14 cases pass both targets + GPU access
+  sanitizer; GPU+CPU smoke/boundary pass.
 
 ## 1. Hardware ceilings (W7900 / gfx1100 / RDNA3)
 
@@ -245,7 +265,7 @@ gates.
 | ---: | --- | --- | --- | --- |
 | 1 | **Raise GEMM reuse (N-tiling / multi-wave tiles / better grid)** — **DONE (`sw-gra.12.1`)** | Baseline `MTiles=4, NTiles=1` AI≈12.7 FLOP/B; isolated FF1/q/CTC at 1.5–1.9 TB/s logical loads, 19–25 TFLOP/s. Probes showed larger grids lose L1 weight reuse; NT2/MT4 drops occupancy 75→56% and hurts FF1/CTC; in-loop tail skip hurts low-wave serving. Implemented compile-time NTiles=2/MTiles=2 (32×32) for rows=1024 shapes only: 72 VGPR / 75% occupancy, same task count, ~20% less logical A+B traffic. | Measured isolated 375: Q 40.7→26.7 us (-34%), mid_in 625.8→463.9 us (-26%), FF1/CTC unchanged. Full serving final `long_20s` 27.95/29.02 ms, A/B ~5% better; med/asr neutral within variance; WER 0.0430 unchanged. | Done |
 | 2 | **Fix small-M GPU path** — **DONE (`sw-gra.12.2`)** | `<16` tokens used `linear_scalar_dynamic`, rereading weights per token: `short_1s` logic weight traffic 12.9× (12.2 GB), 31.7 ms ≈1.8× amplified 80% roof. Implemented: padded 16-row WMMA `MTiles=1` with publish mask `token < tokens`; weight pass reads weights once per tile. | Measured `short_1s` 31.7→8.0 ms (3.94×); 12-token isolated FF1 277→14.7 us, Q 50.6→9.3 us, CTC 1177→142 us; WER unchanged. | Done |
-| 3 | **Fuse/optimize block relative-position attention** | Two kernels 448 µs/layer at 375 tokens (~0.67 TFLOP/s); weights buffer materialized globally; per-key workgroup reductions serialize 128 keys; at 20 s attention ~5–6 ms (~20%) despite ~1.5% FLOPs. Paper showed optimized attention+linear conv gave +49% RTFx on H100; Shaw relbias prevents FlashAttention but block 128 attention permits LDS/shared-prob online softmax and lane-over-key QK mapping. | 2–4× attention speedup → ~3–4 ms saved at 20 s (10–15% TTFS). | Medium |
+| 3 | **Fuse/optimize block relative-position attention** — **DONE (`sw-gra.12.3`)** | Two kernels 448 µs/layer at 375 tokens (~0.67 TFLOP/s); weights buffer materialized globally; per-key workgroup reductions; at 20 s attention ~5–6 ms despite ~1.5% FLOPs. Implemented fused 4-query-token/head kernel: Q/probs in regs/LDS (2 KiB), BF16x4 K/R/V loads, K/V shared across query tile, F32 values, BF16-rounded probs; portable single-lane fallback on x86; old kernels kept as oracle. | Isolated 375 fused 71.9 µs vs 450.2 µs separate (6.3×). Full serving A/B: med 16.36→14.50 ms, asr 34.99→31.64 ms, long 29.85→24.29 ms; WER 0.0430 unchanged. | Done |
 | 4 | **FFT-based log-mel front end** | Direct DFT 2.93 ms/30 s (~2 ms at 20 s, ~0.53 TFLOP/s); 512-point radix-2/4 real FFT cuts ~3000×257×400 terms to ~3000×512×log2(512)/2 butterflies + window/mel; also speeds CPU. | fbank 30 s 2.9 ms → <0.7 ms; save ~1.5–2 ms at 20–30 s (~5–7%); improves CPU RTF slightly. | Low–medium (numeric fixture parity) |
 | 5 | **Softmax single-exp pass; fuse CTC head+argmax** | softmax does 2× exp (257 µs at 375); argmax reads 12 MB twice (144 µs); could store F32 exp in scratch / online softmax, fuse argmax with ctc head or single-pass argmax. | ~0.1–0.25 ms saved per utterance (~0.5%); low priority but simple after main wins. | Low |
 | 6 | **Conv module/store fusion** | GLU (8.7 µs) and conv pointwise lin1 write/read a 3 MB `[T,4096]` interim at 375; fuse GLU into paired-row linear tile or fuse BN/SiLU/dwconv already fused; saves a launch + memory. | ~0.05–0.2 ms per utterance (~0.5%); modest. | Low–medium |
@@ -277,7 +297,7 @@ gates.
    changes.
 
 Priority order for implementation: **#2 small-M routing (done) → #1 GEMM reuse
-(done) → #3 attention (next) → #4 FFT fbank (follow-up) → #5/#6 micro-fusions #7
-dispatch**. The memory-traffic model says the biggest wins come from reducing
+(done) → #3 attention (done) → #4 FFT fbank (follow-up) → #5/#6 micro-fusions
+#7 dispatch**. The memory-traffic model says the biggest wins come from reducing
 repeated weight/activation tile loads and improving resident-wave latency
 hiding, not from reducing arithmetic operation count.

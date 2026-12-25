@@ -19,6 +19,7 @@ kernel.decl @test_layernorm_small(%tokens: index) launch(%input: buffer, %weight
 kernel.decl @test_layernorm_wide(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
 kernel.decl @granite_attn_weights(%tokens: index) launch(%q: buffer, %k: buffer, %rel: buffer, %weights: buffer, %tokens: index)
 kernel.decl @granite_attn_values(%tokens: index) launch(%weights: buffer, %v: buffer, %output: buffer, %tokens: index)
+kernel.decl @granite_attn_fused(%tokens: index) launch(%q: buffer, %k: buffer, %rel: buffer, %weights: buffer, %v: buffer, %output: buffer, %tokens: index)
 kernel.decl @granite_glu(%tokens: index) launch(%input: buffer, %output: buffer, %tokens: index)
 kernel.decl @granite_pool(%tokens: index) launch(%input: buffer, %output: buffer, %tokens: index)
 kernel.decl @granite_dwconv(%tokens: index) launch(%input: buffer, %weight: buffer, %bn_weight: buffer, %bn_bias: buffer, %bn_mean: buffer, %bn_var: buffer, %output: buffer, %tokens_in: index, %tokens_out: index, %stride: i32)
@@ -281,6 +282,32 @@ check.case public @attn_relative_numeric {
   kernel.launch @test_cast_bf16[%c131200](%r_f, %r, %c131200) : [index](tensor<1025x128xf32>, tensor<1025x128xbf16>, index)
   kernel.launch @granite_attn_weights[%tokens](%q, %k, %r, %w, %tokens) : [index](tensor<8x1024xbf16>, tensor<8x1024xbf16>, tensor<1025x128xbf16>, tensor<8x8x128xf32>, index)
   kernel.launch @granite_attn_values[%tokens](%w, %v, %out, %tokens) : [index](tensor<8x8x128xf32>, tensor<8x1024xbf16>, tensor<8x1024xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8192](%e_f, %exp, %c8192) : [index](tensor<8x1024xf32>, tensor<8x1024xbf16>, index)
+  check.expect.approximate actual(%out) expected(%exp) atol(0.02) rtol(0.02) nan(different) : tensor<8x1024xbf16>, tensor<8x1024xbf16>
+  check.return
+}
+
+check.case public @attn_fused_numeric {
+  %q_f = check.file.read.npy path("fixtures/attn_q.npy") : tensor<8x1024xf32>
+  %k_f = check.file.read.npy path("fixtures/attn_k.npy") : tensor<8x1024xf32>
+  %v_f = check.file.read.npy path("fixtures/attn_v.npy") : tensor<8x1024xf32>
+  %r_f = check.file.read.npy path("fixtures/attn_rel.npy") : tensor<1025x128xf32>
+  %e_f = check.file.read.npy path("fixtures/attn_expected.npy") : tensor<8x1024xf32>
+  %q = check.generate.fill value(0.0) : tensor<8x1024xbf16>
+  %k = check.generate.fill value(0.0) : tensor<8x1024xbf16>
+  %v = check.generate.fill value(0.0) : tensor<8x1024xbf16>
+  %r = check.generate.fill value(0.0) : tensor<1025x128xbf16>
+  %w = check.generate.fill value(0.0) : tensor<8x8x128xf32>
+  %out = check.generate.fill value(0.0) : tensor<8x1024xbf16>
+  %exp = check.generate.fill value(0.0) : tensor<8x1024xbf16>
+  %tokens = check.literal value(8) : index
+  %c8192 = check.literal value(8192) : index
+  %c131200 = check.literal value(131200) : index
+  kernel.launch @test_cast_bf16[%c8192](%q_f, %q, %c8192) : [index](tensor<8x1024xf32>, tensor<8x1024xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8192](%k_f, %k, %c8192) : [index](tensor<8x1024xf32>, tensor<8x1024xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8192](%v_f, %v, %c8192) : [index](tensor<8x1024xf32>, tensor<8x1024xbf16>, index)
+  kernel.launch @test_cast_bf16[%c131200](%r_f, %r, %c131200) : [index](tensor<1025x128xf32>, tensor<1025x128xbf16>, index)
+  kernel.launch @granite_attn_fused[%tokens](%q, %k, %r, %w, %v, %out, %tokens) : [index](tensor<8x1024xbf16>, tensor<8x1024xbf16>, tensor<1025x128xbf16>, tensor<8x8x128xf32>, tensor<8x1024xbf16>, tensor<8x1024xbf16>, index)
   kernel.launch @test_cast_bf16[%c8192](%e_f, %exp, %c8192) : [index](tensor<8x1024xf32>, tensor<8x1024xbf16>, index)
   check.expect.approximate actual(%out) expected(%exp) atol(0.02) rtol(0.02) nan(different) : tensor<8x1024xbf16>, tensor<8x1024xbf16>
   check.return
