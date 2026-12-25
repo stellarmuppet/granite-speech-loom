@@ -410,19 +410,24 @@ elastic weight activation, then 16.6 ms warm):
 
 | case | audio | cold ms | warm TTFS p50 / p95 ms | RTF p50 | WER |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `short_1s` | 1.0 s | 34.8 | 8.0 / 8.6 | 0.008 | 0.0000 |
-| `med_8s` | 8.0 s | 15.9 (fresh 106.2) | 14.9 / 15.9 | 0.002 | 0.1000 |
-| `asr_en` | 15.05 s | 35.6 | 33.9 / 34.9 | 0.002 | 0.0278 |
-| `long_20s` | 20.0 s | 29.2 | 30.5 / 31.1 | 0.002 | 0.0278 |
+| `short_1s` | 1.0 s | 34.8 | 8.0 / 8.1 | 0.008 | 0.0000 |
+| `med_8s` | 8.0 s | 15.9 (fresh 106.2) | 15.0 / 15.5 | 0.002 | 0.1000 |
+| `asr_en` | 15.05 s | 35.6 | 33.4 / 34.1 | 0.002 | 0.0278 |
+| `long_20s` | 20.0 s | 29.2 | 28.0 / 29.0 | 0.001 | 0.0278 |
 
 Weighted WER `0.0430`; all warm p50/p95 far below the 250/500 ms budget.
 Optimization `sw-gra.12.2` (small-M gfx11 path) replaced the `<16`-token
 scalar fallback with a padded 16-row WMMA tile that still publishes only
 `token < tokens`; `short_1s` dropped from 31.7/31.8 ms to 8.0/8.6 ms (3.94×)
 and the 12-token isolated kernels dropped FF1 277→14.7 us, Q 50.6→9.3 us,
-CTC 1177→142 us. `med_8s`/`asr_en` also improved slightly (14.9/33.9 ms);
-`long_20s` 30.5 ms is within run-to-run noise of the 30.0 ms baseline (same
-WMMA path for tokens >=16). Baseline/analysis: `docs/roofline-optimization.md`.
+CTC 1177→142 us. Optimization `sw-gra.12.1` (GEMM tile reuse/occupancy)
+probed larger grids, NTiles=2/MTiles=4, and in-loop tail-accumulator skip
+(all rejected by measurement) and kept compile-time NTiles=2/MTiles=2 for
+rows=1024 shapes (same 72 VGPR/75% occupancy, ~20% less logical A+B traffic):
+isolated Q 40.7→26.7 us (-34%), mid_in 625.8→463.9 us (-26%), FF1/CTC
+unchanged; full serving `long_20s` 28.0/29.0 ms (~5% better in alternating
+A/B), med/asr neutral within variance; weighted WER 0.0430 unchanged.
+Baseline/analysis and probe details: `docs/roofline-optimization.md`.
 
 CPU task device (`--warm-repeats 1`; same manifest/references):
 

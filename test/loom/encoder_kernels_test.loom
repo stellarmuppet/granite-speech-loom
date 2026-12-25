@@ -13,6 +13,8 @@ kernel.decl @test_linear_tile_plain(%tokens: index) launch(%input: buffer, %weig
 kernel.decl @test_linear_tile_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_linear_one_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_linear_one_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_nt2_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_nt2_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_layernorm_small(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_layernorm_wide(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
 kernel.decl @granite_attn_weights(%tokens: index) launch(%q: buffer, %k: buffer, %rel: buffer, %weights: buffer, %tokens: index)
@@ -217,6 +219,43 @@ check.case public @linear_smallm_numeric {
   kernel.launch @test_linear_tile_scaled[%tokens](%x, %w, %b, %a, %out_s, %tokens) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<12x16xbf16>, tensor<12x16xbf16>, index)
   kernel.launch @test_cast_bf16[%c192](%ec_f, %exp_s, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
   check.expect.approximate actual(%out_s) expected(%exp_s) atol(0.02) rtol(0.02) nan(different) : tensor<12x16xbf16>, tensor<12x16xbf16>
+  check.return
+}
+
+check.case public @linear_nt2_numeric {
+  // 32x64 N-tiled MTiles=2 WMMA path: 70 tokens exercises full M tiles and
+  // clamped tail overlap publication (tokens 64..69), plus in-place scaled
+  // residual alias.
+  %x_f = check.file.read.npy path("fixtures/linear_nt2_input.npy") : tensor<70x64xf32>
+  %w_f = check.file.read.npy path("fixtures/linear_nt2_weight.npy") : tensor<32x64xf32>
+  %b_f = check.file.read.npy path("fixtures/linear_nt2_bias.npy") : tensor<32xf32>
+  %a_f = check.file.read.npy path("fixtures/linear_nt2_aux.npy") : tensor<70x32xf32>
+  %ep_f = check.file.read.npy path("fixtures/linear_nt2_expected_plain.npy") : tensor<70x32xf32>
+  %ec_f = check.file.read.npy path("fixtures/linear_nt2_expected_scaled.npy") : tensor<70x32xf32>
+  %x = check.generate.fill value(0.0) : tensor<70x64xbf16>
+  %w = check.generate.fill value(0.0) : tensor<32x64xbf16>
+  %b = check.generate.fill value(0.0) : tensor<32xbf16>
+  %a = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %out_p = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %exp_p = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %tokens = check.literal value(70) : index
+  %c4480 = check.literal value(4480) : index
+  %c2048 = check.literal value(2048) : index
+  %c32 = check.literal value(32) : index
+  %c2240 = check.literal value(2240) : index
+  kernel.launch @test_cast_bf16[%c4480](%x_f, %x, %c4480) : [index](tensor<70x64xf32>, tensor<70x64xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2048](%w_f, %w, %c2048) : [index](tensor<32x64xf32>, tensor<32x64xbf16>, index)
+  kernel.launch @test_cast_bf16[%c32](%b_f, %b, %c32) : [index](tensor<32xf32>, tensor<32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2240](%a_f, %a, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  kernel.launch @test_linear_nt2_plain[%tokens](%x, %w, %b, %a, %out_p, %tokens) : [index](tensor<70x64xbf16>, tensor<32x64xbf16>, tensor<32xbf16>, tensor<70x32xbf16>, tensor<70x32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2240](%ep_f, %exp_p, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  check.expect.approximate actual(%out_p) expected(%exp_p) atol(0.02) rtol(0.02) nan(different) : tensor<70x32xbf16>, tensor<70x32xbf16>
+  %io = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %exp_io = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  kernel.launch @test_cast_bf16[%c2240](%a_f, %io, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2240](%ec_f, %exp_io, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  kernel.launch @test_linear_nt2_scaled[%tokens](%x, %w, %b, %io, %io, %tokens) : [index](tensor<70x64xbf16>, tensor<32x64xbf16>, tensor<32xbf16>, tensor<70x32xbf16>, tensor<70x32xbf16>, index)
+  check.expect.approximate actual(%io) expected(%exp_io) atol(0.02) rtol(0.02) nan(different) : tensor<70x32xbf16>, tensor<70x32xbf16>
   check.return
 }
 

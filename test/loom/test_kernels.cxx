@@ -101,3 +101,33 @@ void test_layernorm_wide(loom::type::buffer<const BFloat> input,
                          loom::type::buffer<BFloat> output, Index tokens) {
   test_layernorm_tokens<1024>(input, weight, bias, output, tokens);
 }
+
+// Direct N-tiled MTiles=2 WMMA path probe with small rows/cols so the
+// compile-time-selected production provider (only enabled for RowsN=1024) is
+// also exercised by compact unit fixtures on gfx11; non-gfx11 targets take the
+// portable fallback with the same numerical contract.
+template <int Epilogue>
+[[loom::inline]] void test_linear_nt2_tokens(
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::template_apply<granite_linear_tile>(
+      Index{32}, Index{64}, Index{1}, Index{Epilogue}, Index{1}, 1, input,
+      weight, bias, aux, output, tokens);
+}
+
+#define TEST_NT2_WRAPPER(NAME, EPI)                                         \
+  [[loom::kernel(test_config_linear<32, 64, true, EPI>),                    \
+    loom::symbol(#NAME)]]                                                    \
+  void NAME(loom::type::buffer<const BFloat> input,                          \
+            loom::type::buffer<const BFloat> weight,                         \
+            loom::type::buffer<const BFloat> bias,                           \
+            loom::type::buffer<const BFloat> aux,                            \
+            loom::type::buffer<BFloat> output, Index tokens) {               \
+    test_linear_nt2_tokens<EPI>(input, weight, bias, aux, output, tokens);   \
+  }
+
+TEST_NT2_WRAPPER(test_linear_nt2_plain, 0)
+TEST_NT2_WRAPPER(test_linear_nt2_scaled, 3)

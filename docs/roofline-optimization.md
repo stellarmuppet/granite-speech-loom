@@ -17,6 +17,33 @@ Implemented so far:
   kernels/75% occupancy unchanged. Validated x86:avx2 + gfx11 compile reports
   (118/118 OK, 0 warnings/errors), unit fixtures including new 12-token
   small-M case (x86 + gfx11 + GPU access sanitizer), smoke/boundary/bench.
+- **#1 GEMM tile reuse/occupancy (done, `sw-gra.12.1`)**: probes under
+  `tools/gpu-lock`:
+  - Grid 1024→2048/3072/4096 (warmed): slower (`FF1` 375 148→184 us,
+    `CTC` 375 518→675–868 us) because 1024-workgroup grid-stride assignment
+    lets each workgroup reuse its weight N tile across M groups in L1; more
+    resident workgroups increase weight working set and lose that reuse.
+    Grid 1024 kept.
+  - NTiles=2/MTiles=4: `Q` 375 40.7→38.3 us (-6%) but `FF1`
+    149→165 us (+11%), `CTC` 521→708 us (+36%) with VGPR 72→112 and
+    occupancy 75→56%; rejected (64 KiB weight pair exceeds L1 reuse window).
+  - In-loop tail-accumulator skip: no 375-token win, and full serving A/B
+    regressed (`med_8s` 16.5→19.8 ms, `asr_en` 35.4→37.8 ms, `long_20s`
+    30.3→33.1 ms) from branch/scheduling cost at low-wave counts; rejected.
+  - Implemented **NTiles=2/MTiles=2 (32 tokens × 32 columns) for rows=1024
+    shapes only** (compile-time provider selection keeps baseline MTiles=4
+    register allocation for rows 4096/16384). Same 4 accumulators / 72 VGPR /
+    75% occupancy and same task count; logical A+B traffic falls ~20% (A
+    halves, B doubles). Isolated p50 at 375 tokens: `Q` 40.7→26.7 us (-34%),
+    `mid_in` 625.8→463.9 us (-26%); `FF1`/`CTC` unchanged (baseline MTiles=4
+    selected). Full serving final run: `short_1s` 7.97/8.07 ms,
+    `med_8s` 15.01/15.46 ms, `asr_en` 33.38/34.13 ms, `long_20s`
+    27.95/29.02 ms (p50/p95); alternating A/B runs showed `long_20s`
+    ~30.3→28.6 ms (~5%) with med/asr neutral within run variance; weighted
+    WER 0.0430 and transcripts unchanged. Added small 32×64 NT2 fixture
+    (plain + in-place scaled, 70-token tail overlap): unit 13 cases pass
+    x86:avx2 + gfx11 + GPU access sanitizer; compile reports 118/118 OK,
+    0 warnings/errors.
 
 ## 1. Hardware ceilings (W7900 / gfx1100 / RDNA3)
 
@@ -216,7 +243,7 @@ gates.
 
 | Priority | Opportunity | Why / evidence | Expected effect | Effort |
 | ---: | --- | --- | --- | --- |
-| 1 | **Raise GEMM reuse (N-tiling / multi-wave tiles / better grid)** | Current `MTiles=4, NTiles=1` gives AI≈12.7 FLOP/B and reloads A for every 16-col N tile; isolated FF1/q/CTC run at 1.5–1.9 TB/s logical loads and 19–25 TFLOP/s vs 84.8 T reference GEMM (69% of 123 T). WMMA needs larger effective tiles; 72 VGPR currently gives 75% occupancy; grid is fixed 1024 workgroups while up to ~3072 waves (192 SIMD32 × 16) can be resident. Cheap probes: (a) increase workgroups to 2048/4096 for large-task kernels; (b) NTiles=2/4 per task reusing the A fragment; (c) multi-wave workgroup with LDS-staged A/B for 32×32/64×64 tiles; skip computing unused tail `acc` rows. | Largest bucket (~20 ms layer GEMMs at 20 s). NTiles=4 raises per-kernel AI 12.7→32 FLOP/B and cuts A traffic 4×; combined with better occupancy, 25–50% GEMM time reduction ≈5–10 ms (15–30% TTFS). | Medium–high (kernel redesign; keep portable fallback) |
+| 1 | **Raise GEMM reuse (N-tiling / multi-wave tiles / better grid)** — **DONE (`sw-gra.12.1`)** | Baseline `MTiles=4, NTiles=1` AI≈12.7 FLOP/B; isolated FF1/q/CTC at 1.5–1.9 TB/s logical loads, 19–25 TFLOP/s. Probes showed larger grids lose L1 weight reuse; NT2/MT4 drops occupancy 75→56% and hurts FF1/CTC; in-loop tail skip hurts low-wave serving. Implemented compile-time NTiles=2/MTiles=2 (32×32) for rows=1024 shapes only: 72 VGPR / 75% occupancy, same task count, ~20% less logical A+B traffic. | Measured isolated 375: Q 40.7→26.7 us (-34%), mid_in 625.8→463.9 us (-26%), FF1/CTC unchanged. Full serving final `long_20s` 27.95/29.02 ms, A/B ~5% better; med/asr neutral within variance; WER 0.0430 unchanged. | Done |
 | 2 | **Fix small-M GPU path** — **DONE (`sw-gra.12.2`)** | `<16` tokens used `linear_scalar_dynamic`, rereading weights per token: `short_1s` logic weight traffic 12.9× (12.2 GB), 31.7 ms ≈1.8× amplified 80% roof. Implemented: padded 16-row WMMA `MTiles=1` with publish mask `token < tokens`; weight pass reads weights once per tile. | Measured `short_1s` 31.7→8.0 ms (3.94×); 12-token isolated FF1 277→14.7 us, Q 50.6→9.3 us, CTC 1177→142 us; WER unchanged. | Done |
 | 3 | **Fuse/optimize block relative-position attention** | Two kernels 448 µs/layer at 375 tokens (~0.67 TFLOP/s); weights buffer materialized globally; per-key workgroup reductions serialize 128 keys; at 20 s attention ~5–6 ms (~20%) despite ~1.5% FLOPs. Paper showed optimized attention+linear conv gave +49% RTFx on H100; Shaw relbias prevents FlashAttention but block 128 attention permits LDS/shared-prob online softmax and lane-over-key QK mapping. | 2–4× attention speedup → ~3–4 ms saved at 20 s (10–15% TTFS). | Medium |
 | 4 | **FFT-based log-mel front end** | Direct DFT 2.93 ms/30 s (~2 ms at 20 s, ~0.53 TFLOP/s); 512-point radix-2/4 real FFT cuts ~3000×257×400 terms to ~3000×512×log2(512)/2 butterflies + window/mel; also speeds CPU. | fbank 30 s 2.9 ms → <0.7 ms; save ~1.5–2 ms at 20–30 s (~5–7%); improves CPU RTF slightly. | Low–medium (numeric fixture parity) |
@@ -249,8 +276,8 @@ gates.
    analytical DRAM vs L2 attribution with measured traffic before larger tile
    changes.
 
-Priority order for implementation: **#2 small-M routing (done) → #1/#3 (GEMM
-reuse/occupancy and attention) → #4 FFT fbank (follow-up) → #5/#6 micro-fusions
-#7 dispatch**. The memory-traffic model says the biggest wins come from reducing
+Priority order for implementation: **#2 small-M routing (done) → #1 GEMM reuse
+(done) → #3 attention (next) → #4 FFT fbank (follow-up) → #5/#6 micro-fusions #7
+dispatch**. The memory-traffic model says the biggest wins come from reducing
 repeated weight/activation tile loads and improving resident-wave latency
 hiding, not from reducing arithmetic operation count.

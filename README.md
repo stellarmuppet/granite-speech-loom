@@ -216,10 +216,10 @@ GPU (W7900, 204 W cap, `--pool_backing=elastic --memory_bytes=2gib
 
 | Case | Audio | GPU cold TTFS | GPU warm TTFS p50 / p95 | GPU RTF p50 | WER |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `short_1s` (en) | 1.0 s | 34.8 ms | 8.0 / 8.6 ms | 0.008 | 0.0000 |
-| `med_8s` (en) | 8.0 s | 15.9 ms (fresh 106.2 ms) | 14.9 / 15.9 ms | 0.002 | 0.1000 |
-| `asr_en` (en) | 15.05 s | 35.6 ms | 33.9 / 34.9 ms | 0.002 | 0.0278 |
-| `long_20s` (en) | 20.0 s | 29.2 ms | 30.5 / 31.1 ms | 0.002 | 0.0278 |
+| `short_1s` (en) | 1.0 s | 34.8 ms | 8.0 / 8.1 ms | 0.008 | 0.0000 |
+| `med_8s` (en) | 8.0 s | 15.9 ms (fresh 106.2 ms) | 15.0 / 15.5 ms | 0.002 | 0.1000 |
+| `asr_en` (en) | 15.05 s | 35.6 ms | 33.4 / 34.1 ms | 0.002 | 0.0278 |
+| `long_20s` (en) | 20.0 s | 29.2 ms | 28.0 / 29.0 ms | 0.001 | 0.0278 |
 
 CPU (`--device=task --pool_backing=fixed --workers=8 --preset=cpu`):
 
@@ -234,10 +234,15 @@ Weighted WER across the four cases is **0.0430** on both GPU and CPU. The GPU
 warm TTFS p50/p95 is far inside the 250/500 ms budget at every length. The
 optimization bead `sw-gra.12.2` routed small-token (`T1 < 16`) gfx11 linears to
 a padded 16-row WMMA tile instead of the scalar weight-rereading fallback,
-reducing `short_1s` from 31.7/31.8 ms to 8.0/8.6 ms (3.94×) and removing the
-short-clip latency floor; earlier baseline numbers and roofline analysis are in
-`docs/roofline-optimization.md`. The CPU path is a portable vectorized
-task-device path (~0.18 RTF, about 5.5× faster than real time).
+reducing `short_1s` from 31.7/31.8 ms to 8.0/8.1 ms (3.94×) and removing the
+short-clip latency floor. Optimization `sw-gra.12.1` added a compile-time
+N-tiled 32×32 WMMA provider for rows=1024 shapes (72 VGPR/75% occupancy, ~20%
+less logical A+B traffic), cutting isolated Q 40.7→26.7 us and mid_in
+625.8→463.9 us; full serving `long_20s` measured 28.0/29.0 ms (alternating A/B
+~5% better) with med/asr within variance. Earlier baseline numbers and full
+roofline analysis are in `docs/roofline-optimization.md`. The CPU path is a
+portable vectorized task-device path (~0.18 RTF, about 5.5× faster than real
+time).
 
 Memory/status (GPU, elastic 2 GiB pool): parameters reserved/committed
 `946,249,728` B (902.4 MiB); pool retained reserved `1,026,088,960` B,

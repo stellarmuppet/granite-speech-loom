@@ -429,7 +429,7 @@ static loom::kernel::configuration config_linear(Index tokens) {
 
 LOOM_DEVICE LOOM_TEMPLATE_DECL("granite.linear")
 void granite_linear_tile(Index rows, Index cols, Index has_bias,
-                         Index epilogue, Index wmma_ok,
+                         Index epilogue, Index wmma_ok, int nt2_select,
                          loom::type::buffer<const BFloat> input,
                          loom::type::buffer<const BFloat> weight,
                          loom::type::buffer<const BFloat> bias,
@@ -592,12 +592,14 @@ LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_linear_tile)
 [[loom::priority(1)]]
 void granite_linear_tile_fallback(
     Index rows, Index cols, Index has_bias, Index epilogue, Index wmma_ok,
+    int nt2_select,
     loom::type::buffer<const BFloat> input,
     loom::type::buffer<const BFloat> weight,
     loom::type::buffer<const BFloat> bias,
     loom::type::buffer<const BFloat> aux,
     loom::type::buffer<BFloat> output, Index tokens) {
   (void)wmma_ok;
+  (void)nt2_select;
   if ((cols % Index{8}) == Index{0}) {
     linear_vec_dynamic(rows, cols, has_bias, epilogue, input, weight, bias,
                        aux, output, tokens);
@@ -629,6 +631,46 @@ void granite_linear_tile_fallback(
     if (token < tokens && token >= tok_begin) {
       loom::assume(loom::predicate::lt(token, tokens));
       loom::assume(loom::predicate::range(c, 0, 15));
+      Index row = row_base + c;
+      loom::assume(loom::predicate::lt(row, rows));
+      float value = loom::view::load(scratch, r, c);
+      float b = 0.0f;
+      if (has_bias != Index{0}) {
+        b = static_cast<float>(loom::view::load(bv, row));
+      }
+      float a = linear_load_aux(epilogue, token, row, rv);
+      loom::view::store(
+          linear_epilogue_dynamic(has_bias, epilogue, value, b, a), ov, token,
+          row);
+    }
+  }
+}
+
+// Publishes a 16x32 scratch tile (two adjacent 16-column N tiles for the same
+// token rows) in one pass.
+[[loom::inline]] void wmma_publish_tile2(
+    Index tokens, Index tok_begin, Index row_base, Index origin_row,
+    Index has_bias, Index epilogue,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::view<loom::type::shape<loom::type::dynamic,
+                                       loom::type::dynamic>, float> scratch,
+    loom::type::view<loom::type::shape<loom::type::dynamic,
+                                       loom::type::dynamic>, BFloat> ov,
+    Index rows) {
+  auto bv = loom::buffer::view<loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(bias), loom::type::indices{rows});
+  auto rv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(aux), loom::type::indices{tokens, rows});
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  for (Index idx = lane; idx < Index{512}; idx = idx + lanes) {
+    Index r = idx / Index{32};
+    Index c = idx % Index{32};
+    Index token = origin_row + r;
+    if (token < tokens && token >= tok_begin) {
+      loom::assume(loom::predicate::lt(token, tokens));
+      loom::assume(loom::predicate::range(c, 0, 31));
       Index row = row_base + c;
       loom::assume(loom::predicate::lt(row, rows));
       float value = loom::view::load(scratch, r, c);
@@ -787,16 +829,120 @@ template <int MTiles>
   }
 }
 
+// Two adjacent 16-column N tiles and two 16-token M tiles per task:
+// 32 tokens x 32 output columns, keeping the same task count and 4
+// accumulators as MTiles=4/NTiles=1 while reducing total logical A+B traffic
+// by ~20% (A halves, B doubles, same number of tasks).
+[[loom::inline]] void wmma_linear_nt2_mt2(
+    Index rows, Index cols, Index has_bias, Index epilogue,
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::assume(loom::predicate::range(rows, 32, 1048576));
+  loom::assume(loom::predicate::multiple_of(rows, 32));
+  loom::assume(loom::predicate::range(cols, 16, 1048576));
+  loom::assume(loom::predicate::multiple_of(cols, 16));
+  loom::assume(loom::predicate::range(tokens, 33, 65536));
+  auto iv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input, loom::type::indices{tokens, cols});
+  auto layout = loom::encoding::layout::strided(1u, cols);
+  auto wv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight, loom::type::indices{cols, rows}, layout);
+  auto ov = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      output, loom::type::indices{tokens, rows});
+  auto* scratch_ptr =
+      loom::buffer::alloca<float, loom::memory_space::workgroup, 16>(
+          Index{512});
+  auto scratch = loom::buffer::view<loom::type::dynamic,
+                                    loom::type::dynamic>(
+      scratch_ptr, loom::type::indices{Index{16}, Index{32}});
+  Index m_tiles = (tokens + Index{31}) / Index{32};
+  Index n_tiles = rows / Index{32};
+  Index total = m_tiles * n_tiles;
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index shape16 = Index{16};
+  Index row_last = rows - Index{32};
+  Index col_last = cols - Index{16};
+  auto tile_shape =
+      loom::vector::fragment::shape<Index, Index>{shape16, shape16};
+  Float8 zero = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index n_tile = task % n_tiles;
+    Index m_group = task / n_tiles;
+    Index row_base = n_tile * Index{32};
+    Index tok_base = m_group * Index{32};
+    loom::assume(loom::predicate::range(row_base, 0, row_last));
+    loom::assume(loom::predicate::lt(m_group, m_tiles));
+    Index last_start = tokens - Index{16};
+    Index want1 = tok_base + Index{16};
+    Index origin0 = loom::index::min(tok_base, last_start);
+    Index origin1 = loom::index::min(want1, last_start);
+    loom::assume(loom::predicate::range(origin0, 0, last_start));
+    loom::assume(loom::predicate::range(origin1, 0, last_start));
+    auto acc00 = loom::vector::fragment::attach<
+        loom::vector::fragment::role::init>(zero, tile_shape);
+    auto acc01 = loom::vector::fragment::attach<
+        loom::vector::fragment::role::init>(zero, tile_shape);
+    auto acc10 = loom::vector::fragment::attach<
+        loom::vector::fragment::role::init>(zero, tile_shape);
+    auto acc11 = loom::vector::fragment::attach<
+        loom::vector::fragment::role::init>(zero, tile_shape);
+    for (Index k = Index{0}; k < cols; k = k + shape16) {
+      loom::assume(loom::predicate::range(k, 0, col_last));
+      auto rhs0 = loom::vector::fragment::load<
+          loom::vector::fragment::role::rhs, BFloat16>(
+          wv, loom::type::indices{k, row_base}, tile_shape);
+      auto rhs1 = loom::vector::fragment::load<
+          loom::vector::fragment::role::rhs, BFloat16>(
+          wv, loom::type::indices{k, row_base + Index{16}}, tile_shape);
+      auto lhs0 = loom::vector::fragment::load<
+          loom::vector::fragment::role::lhs, BFloat16>(
+          iv, loom::type::indices{origin0, k}, tile_shape);
+      acc00 = loom::vector::mma(lhs0, rhs0, acc00);
+      acc01 = loom::vector::mma(lhs0, rhs1, acc01);
+      auto lhs1 = loom::vector::fragment::load<
+          loom::vector::fragment::role::lhs, BFloat16>(
+          iv, loom::type::indices{origin1, k}, tile_shape);
+      acc10 = loom::vector::mma(lhs1, rhs0, acc10);
+      acc11 = loom::vector::mma(lhs1, rhs1, acc11);
+    }
+    loom::vector::fragment::store<loom::vector::fragment::role::result>(
+        acc00, scratch, loom::type::indices{Index{0}, Index{0}}, tile_shape);
+    loom::vector::fragment::store<loom::vector::fragment::role::result>(
+        acc01, scratch, loom::type::indices{Index{0}, Index{16}}, tile_shape);
+    loom::kernel::workgroup::barrier();
+    wmma_publish_tile2(tokens, tok_base, row_base, origin0, has_bias, epilogue,
+                       bias, aux, scratch, ov, rows);
+    loom::kernel::workgroup::barrier();
+    if (want1 < tokens) {
+      loom::vector::fragment::store<loom::vector::fragment::role::result>(
+          acc10, scratch, loom::type::indices{Index{0}, Index{0}}, tile_shape);
+      loom::vector::fragment::store<loom::vector::fragment::role::result>(
+          acc11, scratch, loom::type::indices{Index{0}, Index{16}}, tile_shape);
+      loom::kernel::workgroup::barrier();
+      wmma_publish_tile2(tokens, want1, row_base, origin1, has_bias, epilogue,
+                         bias, aux, scratch, ov, rows);
+      loom::kernel::workgroup::barrier();
+    }
+  }
+}
+
 LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_linear_tile)
 [[loom::target(granite_gfx11_target), loom::priority(20)]]
 void granite_linear_tile_wave32(
     Index rows, Index cols, Index has_bias, Index epilogue, Index wmma_ok,
+    int nt2_select,
     loom::type::buffer<const BFloat> input,
     loom::type::buffer<const BFloat> weight,
     loom::type::buffer<const BFloat> bias,
     loom::type::buffer<const BFloat> aux,
     loom::type::buffer<BFloat> output, Index tokens)
-    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+    [[loom::where(loom::target::subgroup::size() == 32u &&
+                  nt2_select == 0)]] {
   if (wmma_ok == Index{0}) {
     linear_scalar_dynamic(rows, cols, has_bias, epilogue, input, weight, bias,
                           aux, output, tokens);
@@ -806,6 +952,30 @@ void granite_linear_tile_wave32(
   } else {
     wmma_linear_dynamic<4>(rows, cols, has_bias, epilogue, input, weight,
                            bias, aux, output, tokens);
+  }
+}
+
+LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_linear_tile)
+[[loom::target(granite_gfx11_target), loom::priority(20)]]
+void granite_linear_tile_wave32_nt2(
+    Index rows, Index cols, Index has_bias, Index epilogue, Index wmma_ok,
+    int nt2_select,
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens)
+    [[loom::where(loom::target::subgroup::size() == 32u &&
+                  nt2_select == 1)]] {
+  if (wmma_ok == Index{0}) {
+    linear_scalar_dynamic(rows, cols, has_bias, epilogue, input, weight, bias,
+                          aux, output, tokens);
+  } else if (tokens <= Index{32}) {
+    wmma_linear_dynamic<1>(rows, cols, has_bias, epilogue, input, weight,
+                           bias, aux, output, tokens);
+  } else {
+    wmma_linear_nt2_mt2(rows, cols, has_bias, epilogue, input, weight, bias,
+                        aux, output, tokens);
   }
 }
 
@@ -875,10 +1045,14 @@ template <loom::type::size_type RowsN, loom::type::size_type ColsN,
       }
     }
   } else {
+    // Compile-time shape selection keeps the N-tiled WMMA provider out of the
+    // register allocation of shapes that benefit more from MTiles=4 weight
+    // reuse (rows 4096/16384) or fallback targets.
+    constexpr int kNt2Select = (RowsN == 1024) ? 1 : 0;
     loom::template_apply<granite_linear_tile>(
         kRows, kCols, HasBias ? Index{1} : Index{0}, Index{Epilogue},
-        kWmmaOk ? Index{1} : Index{0}, input, weight, bias, aux, output,
-        num_tokens);
+        kWmmaOk ? Index{1} : Index{0}, kNt2Select, input, weight, bias, aux,
+        output, num_tokens);
   }
 }
 

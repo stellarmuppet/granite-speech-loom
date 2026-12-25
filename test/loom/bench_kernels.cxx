@@ -28,6 +28,15 @@ void bench_linear_q(loom::type::buffer<const BFloat> input,
   linear_body<1024, 1024, false, 0>(input, weight, bias, aux, output, tokens);
 }
 
+[[loom::kernel(bench_config_linear), loom::symbol("bench_linear_mid_in")]]
+void bench_linear_mid_in(loom::type::buffer<const BFloat> input,
+                         loom::type::buffer<const BFloat> weight,
+                         loom::type::buffer<const BFloat> bias,
+                         loom::type::buffer<const BFloat> aux,
+                         loom::type::buffer<BFloat> output, Index tokens) {
+  linear_body<1024, 16384, true, 2>(input, weight, bias, aux, output, tokens);
+}
+
 [[loom::kernel(bench_config_linear), loom::symbol("bench_linear_ctc")]]
 void bench_linear_ctc(loom::type::buffer<const BFloat> input,
                       loom::type::buffer<const BFloat> weight,
