@@ -185,6 +185,41 @@ check.case public @linear_one_numeric {
   check.return
 }
 
+check.case public @linear_smallm_numeric {
+  // gfx11 small-M path: 12 tokens use one padded 16-row WMMA tile and must
+  // publish only the 12 valid token rows (tokens<16 previously fell back to
+  // the weight-rereading scalar path).
+  %x_f = check.file.read.npy path("fixtures/linear_smallm_input.npy") : tensor<16x256xf32>
+  %w_f = check.file.read.npy path("fixtures/linear_smallm_weight.npy") : tensor<16x256xf32>
+  %b_f = check.file.read.npy path("fixtures/linear_smallm_bias.npy") : tensor<16xf32>
+  %a_f = check.file.read.npy path("fixtures/linear_smallm_aux.npy") : tensor<12x16xf32>
+  %ep_f = check.file.read.npy path("fixtures/linear_smallm_expected_plain.npy") : tensor<12x16xf32>
+  %ec_f = check.file.read.npy path("fixtures/linear_smallm_expected_scaled.npy") : tensor<12x16xf32>
+  %x = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %w = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %b = check.generate.fill value(0.0) : tensor<16xbf16>
+  %a = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %out_p = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %exp_p = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %tokens = check.literal value(12) : index
+  %c4096 = check.literal value(4096) : index
+  %c16 = check.literal value(16) : index
+  %c192 = check.literal value(192) : index
+  kernel.launch @test_cast_bf16[%c4096](%x_f, %x, %c4096) : [index](tensor<16x256xf32>, tensor<16x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4096](%w_f, %w, %c4096) : [index](tensor<16x256xf32>, tensor<16x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16](%b_f, %b, %c16) : [index](tensor<16xf32>, tensor<16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c192](%a_f, %a, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
+  kernel.launch @test_linear_tile_plain[%tokens](%x, %w, %b, %a, %out_p, %tokens) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<12x16xbf16>, tensor<12x16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c192](%ep_f, %exp_p, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
+  check.expect.approximate actual(%out_p) expected(%exp_p) atol(0.02) rtol(0.02) nan(different) : tensor<12x16xbf16>, tensor<12x16xbf16>
+  %out_s = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %exp_s = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  kernel.launch @test_linear_tile_scaled[%tokens](%x, %w, %b, %a, %out_s, %tokens) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<12x16xbf16>, tensor<12x16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c192](%ec_f, %exp_s, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
+  check.expect.approximate actual(%out_s) expected(%exp_s) atol(0.02) rtol(0.02) nan(different) : tensor<12x16xbf16>, tensor<12x16xbf16>
+  check.return
+}
+
 check.case public @attn_relative_numeric {
   %q_f = check.file.read.npy path("fixtures/attn_q.npy") : tensor<8x1024xf32>
   %k_f = check.file.read.npy path("fixtures/attn_k.npy") : tensor<8x1024xf32>

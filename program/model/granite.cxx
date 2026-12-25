@@ -608,7 +608,7 @@ void granite_linear_tile_fallback(
 }
 
 [[loom::inline]] void wmma_publish_tile(
-    Index tokens, Index tok_base, Index row_base, Index origin_row,
+    Index tokens, Index tok_begin, Index row_base, Index origin_row,
     Index has_bias, Index epilogue,
     loom::type::buffer<const BFloat> bias,
     loom::type::buffer<const BFloat> aux,
@@ -626,7 +626,7 @@ void granite_linear_tile_fallback(
     Index r = idx / Index{16};
     Index c = idx % Index{16};
     Index token = origin_row + r;
-    if (token < tokens && token >= tok_base) {
+    if (token < tokens && token >= tok_begin) {
       loom::assume(loom::predicate::lt(token, tokens));
       loom::assume(loom::predicate::range(c, 0, 15));
       Index row = row_base + c;
@@ -656,9 +656,13 @@ template <int MTiles>
   loom::assume(loom::predicate::multiple_of(rows, 16));
   loom::assume(loom::predicate::range(cols, 16, 1048576));
   loom::assume(loom::predicate::multiple_of(cols, 16));
-  loom::assume(loom::predicate::range(tokens, 16, 65536));
+  loom::assume(loom::predicate::range(tokens, 1, 65536));
+  // WMMA always consumes a 16-row M tile. Small token counts read padding rows
+  // from the preallocated workspace activation buffer and publish only
+  // tokens < tokens; callers must provide at least 16 input rows.
+  Index padded = loom::index::max(tokens, Index{16});
   auto iv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
-      input, loom::type::indices{tokens, cols});
+      input, loom::type::indices{padded, cols});
   auto layout = loom::encoding::layout::strided(1u, cols);
   auto wv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
       weight, loom::type::indices{cols, rows}, layout);
@@ -687,7 +691,7 @@ template <int MTiles>
     Index tok_base = m_group * Index{MTiles * 16};
     loom::assume(loom::predicate::range(row_base, 0, row_last));
     loom::assume(loom::predicate::lt(m_group, m_tiles));
-    Index last_start = tokens - Index{16};
+    Index last_start = padded - Index{16};
     Index origin0 = loom::index::min(tok_base, last_start);
     loom::assume(loom::predicate::range(origin0, 0, last_start));
     if constexpr (MTiles == 1) {
@@ -793,7 +797,7 @@ void granite_linear_tile_wave32(
     loom::type::buffer<const BFloat> aux,
     loom::type::buffer<BFloat> output, Index tokens)
     [[loom::where(loom::target::subgroup::size() == 32u)]] {
-  if (wmma_ok == Index{0} || tokens < Index{16}) {
+  if (wmma_ok == Index{0}) {
     linear_scalar_dynamic(rows, cols, has_bias, epilogue, input, weight, bias,
                           aux, output, tokens);
   } else if (tokens <= Index{32}) {

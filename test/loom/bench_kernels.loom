@@ -81,6 +81,35 @@ check.case public @bench_ctc_head {
   check.return
 }
 
+check.case public @bench_enc_ff1_12 {
+  %tokens = check.literal value(12) : index
+  %input = check.generate.fill value(0.1) : tensor<16x1024xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<4096x1024xbf16>
+  %bias = check.generate.fill value(0.0) : tensor<4096xbf16>
+  %output = check.generate.fill value(0.0) : tensor<12x4096xbf16>
+  kernel.launch @bench_linear_ff1[%tokens](%input, %weight, %bias, %weight, %output, %tokens) : [index](tensor<16x1024xbf16>, tensor<4096x1024xbf16>, tensor<4096xbf16>, tensor<4096x1024xbf16>, tensor<12x4096xbf16>, index)
+  check.return
+}
+
+check.case public @bench_enc_q_12 {
+  %tokens = check.literal value(12) : index
+  %input = check.generate.fill value(0.1) : tensor<16x1024xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<1024x1024xbf16>
+  %output = check.generate.fill value(0.0) : tensor<12x1024xbf16>
+  kernel.launch @bench_linear_q[%tokens](%input, %weight, %weight, %weight, %output, %tokens) : [index](tensor<16x1024xbf16>, tensor<1024x1024xbf16>, tensor<1024x1024xbf16>, tensor<1024x1024xbf16>, tensor<12x1024xbf16>, index)
+  check.return
+}
+
+check.case public @bench_ctc_head_12 {
+  %tokens = check.literal value(12) : index
+  %input = check.generate.fill value(0.1) : tensor<16x1024xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<16384x1024xbf16>
+  %bias = check.generate.fill value(0.0) : tensor<16384xbf16>
+  %output = check.generate.fill value(0.0) : tensor<12x16384xbf16>
+  kernel.launch @bench_linear_ctc[%tokens](%input, %weight, %bias, %weight, %output, %tokens) : [index](tensor<16x1024xbf16>, tensor<16384x1024xbf16>, tensor<16384xbf16>, tensor<16384x1024xbf16>, tensor<12x16384xbf16>, index)
+  check.return
+}
+
 check.case public @bench_glu {
   %tokens = check.literal value(375) : index
   %input = check.generate.fill value(0.1) : tensor<375x4096xbf16>
@@ -115,3 +144,6 @@ check.benchmark<@bench_ctc_head> @ctc_head_375
 check.benchmark<@bench_glu> @glu_375
 check.benchmark<@bench_softmax_vocab> @softmax_375
 check.benchmark<@bench_ctc_argmax> @ctc_argmax_375
+check.benchmark<@bench_enc_ff1_12> @enc_ff1_12
+check.benchmark<@bench_enc_q_12> @enc_q_12
+check.benchmark<@bench_ctc_head_12> @ctc_head_12

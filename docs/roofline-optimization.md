@@ -1,9 +1,22 @@
 # Granite Speech 5.0 470M TurboCTC — roofline estimate and optimization opportunities
 
-Status: analysis (2026-12-25). Calculated from the validated Loom package
-(`bbce007`/`6b99a39`), its isolated kernel benchmarks and the pinned
-granite-speech-5.0-470m-turboctc checkpoint, plus public hardware/RDNA3
-evidence. **No optimization below has been implemented or claimed yet.**
+Status: analysis (2026-12-25), with implemented results tracked below. Baseline
+calculated from the validated Loom package (`bbce007`/`6b99a39`), its isolated
+kernel benchmarks and the pinned granite-speech-5.0-470m-turboctc checkpoint,
+plus public hardware/RDNA3 evidence. Optimization beads are tracked in
+`sw-gra.12` and children `sw-gra.12.1`..`sw-gra.12.8`.
+
+Implemented so far:
+- **#2 small-M gfx11 path (done, `sw-gra.12.2`)**: tokens `<16` now run one
+  padded 16-row WMMA tile (`wmma_linear_dynamic<1>`) and publish only
+  `token < tokens` instead of `linear_scalar_dynamic` rereading weights per
+  token. Isolated 12-token p50: FF1 277.3→14.7 us (18.9×), Q 50.6→9.3 us
+  (5.4×), CTC head 1177.2→142.3 us (8.3×). GPU warm TTFS p50/p95: `short_1s`
+  31.67/31.78→8.03/8.56 ms (3.94×), `med_8s` 15.67→14.86 ms, `asr_en`
+  35.86→33.94 ms; weighted WER 0.0430 and transcripts unchanged; 375-token
+  kernels/75% occupancy unchanged. Validated x86:avx2 + gfx11 compile reports
+  (118/118 OK, 0 warnings/errors), unit fixtures including new 12-token
+  small-M case (x86 + gfx11 + GPU access sanitizer), smoke/boundary/bench.
 
 ## 1. Hardware ceilings (W7900 / gfx1100 / RDNA3)
 
@@ -204,7 +217,7 @@ gates.
 | Priority | Opportunity | Why / evidence | Expected effect | Effort |
 | ---: | --- | --- | --- | --- |
 | 1 | **Raise GEMM reuse (N-tiling / multi-wave tiles / better grid)** | Current `MTiles=4, NTiles=1` gives AI≈12.7 FLOP/B and reloads A for every 16-col N tile; isolated FF1/q/CTC run at 1.5–1.9 TB/s logical loads and 19–25 TFLOP/s vs 84.8 T reference GEMM (69% of 123 T). WMMA needs larger effective tiles; 72 VGPR currently gives 75% occupancy; grid is fixed 1024 workgroups while up to ~3072 waves (192 SIMD32 × 16) can be resident. Cheap probes: (a) increase workgroups to 2048/4096 for large-task kernels; (b) NTiles=2/4 per task reusing the A fragment; (c) multi-wave workgroup with LDS-staged A/B for 32×32/64×64 tiles; skip computing unused tail `acc` rows. | Largest bucket (~20 ms layer GEMMs at 20 s). NTiles=4 raises per-kernel AI 12.7→32 FLOP/B and cuts A traffic 4×; combined with better occupancy, 25–50% GEMM time reduction ≈5–10 ms (15–30% TTFS). | Medium–high (kernel redesign; keep portable fallback) |
-| 2 | **Fix small-M GPU path** | `<16` tokens uses `linear_scalar_dynamic`, rereading weights per token: `short_1s` logic weight traffic 12.9× (12.2 GB), 31.7 ms ≈1.8× amplified 80% roof; WMMA M<16 wastes 16-row tiles (GPUOpen/hipEngine). Route gfx11 small M to existing vectorized `linear_vec_dynamic` or row-packed/MTiles2 path. | `short_1s` 31.7 ms → single-digit ms (4–6× on short clips); removes worst-case latency floor. | Low (selector/route + fixture validation) |
+| 2 | **Fix small-M GPU path** — **DONE (`sw-gra.12.2`)** | `<16` tokens used `linear_scalar_dynamic`, rereading weights per token: `short_1s` logic weight traffic 12.9× (12.2 GB), 31.7 ms ≈1.8× amplified 80% roof. Implemented: padded 16-row WMMA `MTiles=1` with publish mask `token < tokens`; weight pass reads weights once per tile. | Measured `short_1s` 31.7→8.0 ms (3.94×); 12-token isolated FF1 277→14.7 us, Q 50.6→9.3 us, CTC 1177→142 us; WER unchanged. | Done |
 | 3 | **Fuse/optimize block relative-position attention** | Two kernels 448 µs/layer at 375 tokens (~0.67 TFLOP/s); weights buffer materialized globally; per-key workgroup reductions serialize 128 keys; at 20 s attention ~5–6 ms (~20%) despite ~1.5% FLOPs. Paper showed optimized attention+linear conv gave +49% RTFx on H100; Shaw relbias prevents FlashAttention but block 128 attention permits LDS/shared-prob online softmax and lane-over-key QK mapping. | 2–4× attention speedup → ~3–4 ms saved at 20 s (10–15% TTFS). | Medium |
 | 4 | **FFT-based log-mel front end** | Direct DFT 2.93 ms/30 s (~2 ms at 20 s, ~0.53 TFLOP/s); 512-point radix-2/4 real FFT cuts ~3000×257×400 terms to ~3000×512×log2(512)/2 butterflies + window/mel; also speeds CPU. | fbank 30 s 2.9 ms → <0.7 ms; save ~1.5–2 ms at 20–30 s (~5–7%); improves CPU RTF slightly. | Low–medium (numeric fixture parity) |
 | 5 | **Softmax single-exp pass; fuse CTC head+argmax** | softmax does 2× exp (257 µs at 375); argmax reads 12 MB twice (144 µs); could store F32 exp in scratch / online softmax, fuse argmax with ctc head or single-pass argmax. | ~0.1–0.25 ms saved per utterance (~0.5%); low priority but simple after main wins. | Low |
@@ -236,8 +249,8 @@ gates.
    analytical DRAM vs L2 attribution with measured traffic before larger tile
    changes.
 
-Priority order for implementation: **#1/#3 (GEMM reuse/occupancy and
-attention) → #2 small-M routing → #4 FFT fbank → #5/#6 micro-fusions #7
-dispatch**. The memory-traffic model says the biggest wins come from reducing
+Priority order for implementation: **#2 small-M routing (done) → #1/#3 (GEMM
+reuse/occupancy and attention) → #4 FFT fbank (follow-up) → #5/#6 micro-fusions
+#7 dispatch**. The memory-traffic model says the biggest wins come from reducing
 repeated weight/activation tile loads and improving resident-wave latency
 hiding, not from reducing arithmetic operation count.

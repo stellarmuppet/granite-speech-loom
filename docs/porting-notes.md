@@ -410,15 +410,19 @@ elastic weight activation, then 16.6 ms warm):
 
 | case | audio | cold ms | warm TTFS p50 / p95 ms | RTF p50 | WER |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `short_1s` | 1.0 s | 34.8 | 31.7 / 31.8 | 0.032 | 0.0000 |
-| `med_8s` | 8.0 s | 15.9 (fresh 106.2) | 15.7 / 16.5 | 0.002 | 0.1000 |
-| `asr_en` | 15.05 s | 35.6 | 35.9 / 36.7 | 0.002 | 0.0278 |
-| `long_20s` | 20.0 s | 29.2 | 30.0 / 31.0 | 0.001 | 0.0278 |
+| `short_1s` | 1.0 s | 34.8 | 8.0 / 8.6 | 0.008 | 0.0000 |
+| `med_8s` | 8.0 s | 15.9 (fresh 106.2) | 14.9 / 15.9 | 0.002 | 0.1000 |
+| `asr_en` | 15.05 s | 35.6 | 33.9 / 34.9 | 0.002 | 0.0278 |
+| `long_20s` | 20.0 s | 29.2 | 30.5 / 31.1 | 0.002 | 0.0278 |
 
 Weighted WER `0.0430`; all warm p50/p95 far below the 250/500 ms budget.
-`short_1s` is slower than `med_8s` because `T1=12 < 16` takes the scalar
-GEMM fallback on gfx11 (follow-up: use the vectorized fallback or safe
-masked MTiles1 for small token counts).
+Optimization `sw-gra.12.2` (small-M gfx11 path) replaced the `<16`-token
+scalar fallback with a padded 16-row WMMA tile that still publishes only
+`token < tokens`; `short_1s` dropped from 31.7/31.8 ms to 8.0/8.6 ms (3.94×)
+and the 12-token isolated kernels dropped FF1 277→14.7 us, Q 50.6→9.3 us,
+CTC 1177→142 us. `med_8s`/`asr_en` also improved slightly (14.9/33.9 ms);
+`long_20s` 30.5 ms is within run-to-run noise of the 30.0 ms baseline (same
+WMMA path for tokens >=16). Baseline/analysis: `docs/roofline-optimization.md`.
 
 CPU task device (`--warm-repeats 1`; same manifest/references):
 
@@ -472,8 +476,8 @@ toolchain), so no Moonshine latency/WER number is claimed.
 - Max recording length 30 s (480,000 samples); inputs <70 ms are zero-padded
   to 70 ms (reference feature extractor fails below 1120 samples).
 - `x86:scalar` compiler gap (`LOWERING/034`); `x86:avx2` validated.
-- GPU short-input (`T1 < 16`, ~<1.3 s) scalar GEMM fallback is slower than
-  longer inputs; vectorized small-token fallback is a follow-up.
+- GPU short-input (`T1 < 16`, ~<1.3 s) now uses a padded 16-row WMMA tile and
+  takes 8.0 ms; remaining roofline opportunities are tracked in `sw-gra.12`.
 - Large vocabulary projections (`out`/`ctc_head` 16384×1024 and `out_mid`
   1024×16384) and vocab softmax dominate kernel time at T1=375; further
   fusion/optimization is possible but current TTFS is well inside budget.
