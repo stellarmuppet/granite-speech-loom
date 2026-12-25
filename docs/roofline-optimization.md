@@ -1,0 +1,243 @@
+# Granite Speech 5.0 470M TurboCTC — roofline estimate and optimization opportunities
+
+Status: analysis (2026-12-25). Calculated from the validated Loom package
+(`bbce007`/`6b99a39`), its isolated kernel benchmarks and the pinned
+granite-speech-5.0-470m-turboctc checkpoint, plus public hardware/RDNA3
+evidence. **No optimization below has been implemented or claimed yet.**
+
+## 1. Hardware ceilings (W7900 / gfx1100 / RDNA3)
+
+| Item | Value | Source |
+| --- | ---: | --- |
+| GPU | Radeon PRO W7900, Navi 31, RDNA3 (`gfx1100` / `gfx11-generic`) | AMD spec / device query |
+| Compute units / FP32 SIMD32 | 96 CUs, 2 SIMD32/CU (192 SIMD32), wave32 | AMD / rocminfo via hipEngine ROOFLINE |
+| Boost clock | 2499 MHz (spec; 204 W cap active in our runs vs 295 W board TDP) | AMD spec / host policy |
+| Memory | 48 GB GDDR6, 384-bit, **864 GB/s** theoretical; 96 MB Infinity Cache (L3), 6 MB L2, 64 KiB LDS/CU | AMD spec / hipEngine ROOFLINE |
+| FP32 vector peak | 61.3 TFLOP/s | AMD spec |
+| FP16/BF16 matrix (WMMA) peak | **123 TFLOP/s** (512 BF16 FLOPs/clock/CU × 96 CU × 2.499 GHz ≈ 122.9) | AMD GPUOpen RDNA3 WMMA guide; AMD spec |
+| BF16 WMMA measured reference | **84.8 TFLOP/s** (`torch.matmul` 4096³, 69% of spec) | hipEngine ROOFLINE |
+| Roofline ridge point | 142 FLOP/B (123 T / 864 GB/s); 98 FLOP/B using measured 84.8 T | calculated; hipEngine ROOFLINE |
+| WMMA tile | fixed 16×16×16 per wave32/64; A/B fragments 8 VGPR each, C/D 8 VGPR in wave32; A/B replicated across half-waves; only 16×16 M/N tiles on RDNA3 | AMD GPUOpen WMMA guide |
+| Per-dispatch cost (HIP reference) | ~1–3 µs typical (PM4 build, doorbell, MEC/SPI); graph replay gave only 2.6–3.9% end-to-end on decode | hipEngine ROOFLINE / tuning guide |
+
+204 W cap caveat: the 295 W TDP spec peaks are an upper bound; sustained
+`sclk` may be lower under our 204 W cap (hipEngine notes real sustained
+bandwidth ~750–820 GB/s and clock throttling under load). Even after scaling
+for the cap, our measured kernels reach only ~17–20% of the 123 TFLOP/s
+WMMA peak, so the gap is kernel/traffic efficiency, not just power.
+
+## 2. Workload model and raw FLOP/memory roofs
+
+Exact linear/convolution/attention MAC counts for our token geometry
+(`T = ceil(mel_frames/2)`, `T0=T/2`, `T1=T0/2`; attention counts QK,
+relative-position bias dot, and AV; elementwise/softmax/SFU excluded from
+GEMM FLOPs):
+
+| Case | `T / T0 / T1` | GEMM+conv GFLOP | Unique weights | Raw compute roof @123 T | Ideal weight-stream roof @864 GB/s / 80% | Measured GPU warm TTFS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `short_1s` (1.0 s) | 50 / 25 / 12 | 13.73 | 946 MB | 0.11 ms | 1.10 / 1.37 ms | 31.67 ms |
+| `med_8s` (8.0 s) | 400 / 200 / 100 | 114.43 | 946 MB | 0.93 ms | 1.10 / 1.37 ms | 15.67 ms |
+| `asr_en` (15.05 s) | 753 / 376 / 188 | 215.32 | 946 MB | 1.75 ms | 1.10 / 1.37 ms | 35.86 ms |
+| `long_20s` (20.0 s) | 1000 / 500 / 250 | 286.69 | 946 MB | 2.33 ms | 1.10 / 1.37 ms | 29.99 ms |
+| max 30 s | 1500 / 750 / 375 | 430.04 | 946 MB | 3.50 ms | 1.10 / 1.37 ms | not measured |
+
+FLOP distribution at 30 s: layers 391.3 GFLOP (layer0 67.2, layer1 33.6,
+regular 14 layers 290.4; attention only ~5.8 GFLOP = 1.3%) + vocab
+projections/self-conditioning 37.7 GFLOP (8.8%) + input linear ~1 GFLOP.
+So raw FLOPs say "compute-bound and ~3.5 ms", but measured 8–20 s TTFS is
+13–20× slower than even the ideal roofs, and attention—only ~1.3% of
+FLOPs—takes a very large share of kernel time because its achieved throughput
+is low. **The raw FLOP roof is the wrong optimization guide here**, exactly as
+noted: these workloads are dominated by weight/activation traffic and
+per-kernel efficiency, not FLOPs.
+
+## 3. Why memory traffic, not FLOPs, sets the current ceiling
+
+### 3.1 Weight traffic amplification from current M tiling
+
+Our gfx11 WMMA path computes `MTiles=4` × 16 rows = 64 tokens per workgroup
+task (MTiles1 for 16–32 tokens; scalar fallback for <16 tokens), so each
+weight matrix is re-read `m_groups = ceil(tokens/64)` times (MTiles1:
+`ceil(tokens/16)`; scalar <16 tokens: re-read once per token!). Whole-model
+logical weight traffic (every GEMM invocation, including tied `encoder.out`
+read by mid-layer and CTC head) under the current kernels:
+
+| Case | `m_groups` T/T0/T1 | Weight traffic | Amplification vs 946 MB | Roof @864 / 80% | Measured GPU | Effective weight BW |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `short_1s` | 1 / 2 / 12 (scalar) | **12.20 GB** | 12.9× | 14.1 / 17.6 ms | 31.67 ms | 385 GB/s |
+| `med_8s` | 7 / 4 / 2 | 2.56 GB | 2.7× | 3.0 / 3.7 ms | 15.67 ms | 163 GB/s |
+| `asr_en` | 12 / 6 / 3 | 3.90 GB | 4.1× | 4.5 / 5.6 ms | 35.86 ms | 109 GB/s |
+| `long_20s` | 16 / 8 / 4 | 5.20 GB | 5.5× | 6.0 / 7.5 ms | 29.99 ms | 173 GB/s |
+| max 30 s | 24 / 12 / 6 | 7.79 GB | 8.2× | 9.0 / 11.3 ms | not measured | — |
+
+Consequences:
+
+- `short_1s` is dominated by the `<16`-token scalar fallback: weights are
+  re-read ~12× for layers 2–15 and the vocab projections, and the measured
+  31.7 ms is only ~1.8× above the amplified 80%-bandwidth roof. This is a
+  concrete memory-bound failure mode; routing small M to the existing vector
+  row-amortized path should collapse most of it.
+- For longer clips, amplified weight traffic explains a large part of the
+  gap, but effective weight HBM bandwidth is still only ~110–175 GB/s
+  (13–20% of 864 GB/s): the GPU is not saturating DRAM either because much of
+  the repeated data hits L2/L3/Infinity Cache, because each workgroup reloads
+  activations too (below), and because non-GEMM kernels (attention, fbank,
+  softmax, argmax) and launch boundaries serialize the request.
+
+### 3.2 Logical A+B traffic and per-kernel arithmetic intensity
+
+Each WMMA workgroup computes one 16-column N tile and reloads the A/input
+fragment for every N tile; B/weights are reloaded for every M group. For a
+BF16 linear `M×K×N` with `MTiles` M-tiles of 16 rows and `NTiles` N-tiles of
+16 columns (current kernel `NTiles=1`):
+
+```
+FLOPs = 2*M*N*K
+logical global bytes (A+B) = (MTiles + NTiles) * 16*K*2
+                              * (M/(MTiles*16)) * (N/(NTiles*16))
+AI = 16 * MTiles * NTiles / (MTiles + NTiles)  FLOP/B
+```
+
+With the current `MTiles=4, NTiles=1`, **AI ≈ 12.8 FLOP/B independent of M**
+(12.1–12.7 measured for our production shapes; scalar path is much worse).
+That is far below the BF16 ridge point (142 spec / 98 measured), i.e. deep in
+the memory-hierarchy-bound regime. Using measured isolated kernel times:
+
+| Kernel (375 tokens) | GFLOP | A traffic | B traffic | Total logical | AI FLOP/B | Achieved | Logical load rate |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `bench_linear_ff1` 4096×1024 | 3.15 | 196.6 MB | 50.3 MB | 246.9 MB | 12.7 | 21.4 TFLOP/s | 1.68 TB/s |
+| `bench_linear_q` 1024×1024 | 0.79 | 49.2 MB | 12.6 MB | 61.7 MB | 12.7 | 18.8 TFLOP/s | 1.48 TB/s |
+| `bench_linear_ctc` 16384×1024 | 12.58 | 786.4 MB | 201.3 MB | 987.8 MB | 12.7 | 24.5 TFLOP/s | 1.93 TB/s |
+
+The logical load rates are 1.5–1.9 TB/s—already approaching the measured L2
+bandwidth (~2.88 TB/s) and above L3 (~2.30 TB/s) and VRAM (864 GB/s) in
+hipEngine's RDNA3 reference—so the kernels are limited by repeated L2/L1
+loads and instruction/latency stalls, not by FMA count. (These are analytical
+logical bytes, not hardware counters; isolated repeated-dispatch weights of
+8–34 MB also fit the 96 MB Infinity Cache, so isolated kernels are cache-hot
+and not a DRAM-bandwidth measurement. hipEngine explicitly warns against
+treating cache-hot microbenchmarks as DRAM roofs.)
+
+Whole-utterance logical GEMM A+B traffic (including A re-reads) is ~12.6 GB
+(8 s), ~25.5 GB (20 s), ~38.2 GB (30 s); averaged over the measured TTFS
+that is 0.53–0.85 TB/s, while individual GEMMs reach 1.5–1.9 TB/s when
+back-to-back—showing both tile-traffic amplification and non-GEMM/serialized
+time in the request.
+
+### 3.3 Non-GEMM kernel costs (isolated p50, 375-token/30-s shapes)
+
+| Kernel/work | p50 | Share/observation |
+| --- | ---: | --- |
+| `granite_fbank_power` 30 s | 2.93 ms | direct DFT: ~3000×257×400 windowed terms at ~0.53 TFLOP/s; instruction/SFU-bound; ~7% of 20 s TTFS |
+| attention weights + values 375 tokens | 258 + 190 = 448 µs/layer | combined ~0.67 TFLOP/s (QK+relbias+AV ≈0.30 GFLOP), ~1/3 of an isolated regular-layer linear time at T1=375 despite ~1.5% of FLOPs |
+| softmax 375×16384 | 257 µs | two exp passes (~12 M exp); MFU/SFU and memory bound |
+| argmax 375×16384 | 144 µs | two passes over 12 MB logits; ~171 GB/s; reduction/latency bound |
+| GLU 375×4096→2048 | 8.7 µs | small; launch/memory; fusible into conv lin1 epilogue |
+| LayerNorm 375×1024 | 4.4 µs | ~340 GB/s; launch/memory bound |
+| launch count | ~302 dispatches/utterance | at 1–3 µs each ≈0.3–0.9 ms (~1–3% of 20–30 ms); not the primary bottleneck before fusion/tiling |
+
+Approximate 20 s budget (derived from isolated p50s and block/token counts,
+not a full kernel trace): layer GEMMs ~20 ms, attention ~5–6 ms (~20%),
+fbank ~2 ms (~7%), vocab projections + softmax + argmax ~1.3 ms (~4%),
+remaining elementwise/norm/launch ~2–3 ms. Attention's time share is much
+larger than its FLOP share because of its low achieved throughput.
+
+## 4. Internet evidence informing the estimates
+
+All URLs are public references checked 2026-12-25:
+
+1. **AMD Radeon PRO W7900 specs / datasheet** — 96 CUs, 48 GB GDDR6,
+   384-bit, 864 GB/s, 61.32 TFLOP/s FP32, 295 W board power; AMD product
+   page also lists FP16 matrix peak 123 TFLOP/s:
+   <https://www.amd.com/en/products/graphics/workstations/radeon-pro/w7900.html>,
+   <https://www.amd.com/content/dam/amd/en/documents/products/graphics/workstation/radeon-pro-w7900-datasheet.pdf>.
+2. **AMD GPUOpen, "How to accelerate AI applications on RDNA 3 using WMMA"**
+   — BF16 512 FLOPS/clock/CU (vs 256 FP16 on RDNA2); WMMA is a wave-wide
+   16×16×16 tile instruction; 16×16 is the only RDNA3 WMMA shape; fragments
+   consume VGPRs; wave32 A/B data replicated across half-waves; source
+   layout/reuse matters:
+   <https://gpuopen.com/learn/wmma_on_rdna3/>.
+3. **hipEngine `ROOFLINE.md` (W7900/RDNA3 performance model)** — 96 CUs,
+   2 SIMD32/CU, max 16 waves/SIMD, 864 GB/s VRAM, L1 6.14 TB/s / L2
+   2.88 TB/s / L3 2.30 TB/s; BF16 WMMA measured 84.8 TFLOP/s (69% of 123
+   spec); ridge point formula; VGPR occupancy cliffs; cache-hot warning;
+   per-dispatch cost 1–3 µs and graph replay 2.6–3.9%:
+   <https://raw.githubusercontent.com/shisa-ai/hipEngine/main/docs/ROOFLINE.md>.
+4. **hipEngine `RDNA3-TUNING-GUIDE.md`** — "start from bytes and occupancy,
+   not peak arithmetic"; WMMA only useful when enough real rows fill the
+   16-row tile; M=1 wastes tile rows; byte/layout/reuse before intrinsics;
+   LDS only to create reuse or repair a layout; clamps/barriers/VGPRs;
+   validate leaf wins on the full product owner; rejected shortcuts
+   ("WMMA for every linear", "more workgroups means higher occupancy",
+   "stage everything in LDS", cache-hot bandwidth claims):
+   <https://raw.githubusercontent.com/shisa-ai/hipEngine/main/docs/RDNA3-TUNING-GUIDE.md>.
+5. **Kingsbury et al., "Design of the IBM Granite 5.0 TurboCTC ASR Model",
+   arXiv:2609.20104v1 (2026)** — 16 Conformer blocks hidden 1024, output
+   16384; block-diagonal attention and self-conditioning; inference speedups
+   from replacing 1×1 convs with linear layers and optimized attention
+   (RTFx 9229 → 13715, +49% on H100, batch 128); notes Shaw relative
+   positional encoding precludes FlashAttention (relevant to fusing our
+   relative-bias attention):
+   <https://arxiv.org/html/2609.20104v1>.
+6. **Roofline model methodology** (AI = FLOPs/bytes, ridge point = peak
+   compute / peak bandwidth; memory vs compute bound):
+   <https://docs.nersc.gov/tools/performance/roofline>,
+   <https://en.wikipedia.org/wiki/Roofline_model>.
+
+Evidence caveats: hipEngine's ROOFLINE/tuning numbers include RX 7900
+XTX / gfx1100 measurements on the same Navi 31 GCD and are directional
+references for W7900, not same-host guarantees; our W7900 is 204 W-capped;
+we do not have hardware profiler counters in this Loom package, so the byte
+counts above are analytical logical-traffic estimates, and isolated kernel
+benchmarks are cache-hot repeated dispatches (weights 8–34 MB fit the 96 MB
+Infinity Cache). A real full-request profile with rotation/cold caches and
+kernel timestamps should be collected before claiming a specific bandwidth
+shortfall.
+
+## 5. Ranked optimization opportunities (informed by the model + evidence)
+
+Expected savings are order-of-magnitude estimates for a 20 s utterance
+(~30 ms GPU TTFS) from Amdahl-style share × plausible speedup; every item
+still needs measurement on the idle GPU and full-request correctness/quality
+gates.
+
+| Priority | Opportunity | Why / evidence | Expected effect | Effort |
+| ---: | --- | --- | --- | --- |
+| 1 | **Raise GEMM reuse (N-tiling / multi-wave tiles / better grid)** | Current `MTiles=4, NTiles=1` gives AI≈12.7 FLOP/B and reloads A for every 16-col N tile; isolated FF1/q/CTC run at 1.5–1.9 TB/s logical loads and 19–25 TFLOP/s vs 84.8 T reference GEMM (69% of 123 T). WMMA needs larger effective tiles; 72 VGPR currently gives 75% occupancy; grid is fixed 1024 workgroups while up to ~3072 waves (192 SIMD32 × 16) can be resident. Cheap probes: (a) increase workgroups to 2048/4096 for large-task kernels; (b) NTiles=2/4 per task reusing the A fragment; (c) multi-wave workgroup with LDS-staged A/B for 32×32/64×64 tiles; skip computing unused tail `acc` rows. | Largest bucket (~20 ms layer GEMMs at 20 s). NTiles=4 raises per-kernel AI 12.7→32 FLOP/B and cuts A traffic 4×; combined with better occupancy, 25–50% GEMM time reduction ≈5–10 ms (15–30% TTFS). | Medium–high (kernel redesign; keep portable fallback) |
+| 2 | **Fix small-M GPU path** | `<16` tokens uses `linear_scalar_dynamic`, rereading weights per token: `short_1s` logic weight traffic 12.9× (12.2 GB), 31.7 ms ≈1.8× amplified 80% roof; WMMA M<16 wastes 16-row tiles (GPUOpen/hipEngine). Route gfx11 small M to existing vectorized `linear_vec_dynamic` or row-packed/MTiles2 path. | `short_1s` 31.7 ms → single-digit ms (4–6× on short clips); removes worst-case latency floor. | Low (selector/route + fixture validation) |
+| 3 | **Fuse/optimize block relative-position attention** | Two kernels 448 µs/layer at 375 tokens (~0.67 TFLOP/s); weights buffer materialized globally; per-key workgroup reductions serialize 128 keys; at 20 s attention ~5–6 ms (~20%) despite ~1.5% FLOPs. Paper showed optimized attention+linear conv gave +49% RTFx on H100; Shaw relbias prevents FlashAttention but block 128 attention permits LDS/shared-prob online softmax and lane-over-key QK mapping. | 2–4× attention speedup → ~3–4 ms saved at 20 s (10–15% TTFS). | Medium |
+| 4 | **FFT-based log-mel front end** | Direct DFT 2.93 ms/30 s (~2 ms at 20 s, ~0.53 TFLOP/s); 512-point radix-2/4 real FFT cuts ~3000×257×400 terms to ~3000×512×log2(512)/2 butterflies + window/mel; also speeds CPU. | fbank 30 s 2.9 ms → <0.7 ms; save ~1.5–2 ms at 20–30 s (~5–7%); improves CPU RTF slightly. | Low–medium (numeric fixture parity) |
+| 5 | **Softmax single-exp pass; fuse CTC head+argmax** | softmax does 2× exp (257 µs at 375); argmax reads 12 MB twice (144 µs); could store F32 exp in scratch / online softmax, fuse argmax with ctc head or single-pass argmax. | ~0.1–0.25 ms saved per utterance (~0.5%); low priority but simple after main wins. | Low |
+| 6 | **Conv module/store fusion** | GLU (8.7 µs) and conv pointwise lin1 write/read a 3 MB `[T,4096]` interim at 375; fuse GLU into paired-row linear tile or fuse BN/SiLU/dwconv already fused; saves a launch + memory. | ~0.05–0.2 ms per utterance (~0.5%); modest. | Low–medium |
+| 7 | **Dispatch/kernel fusion vs graph replay** | ~302 launches at 1–3 µs = 0.3–0.9 ms (1–3%); hipEngine graph replay only 2.6–3.9% on decode; fusion of repeated small kernels (layernorm/residual, norm+linear) has more upside than replay alone. | 1–3% at best without structural fusions. | Low (if Loom exposes replay) / medium for fusions |
+| 8 | **CPU path** | Already ~0.18 RTF (~5.5× real time); scalar loops in fbank/dwconv/glu/pool/attention/softmax/argmax could be vectorized like the linear path; CPU is correctness/oracle target, not latency target. | RTF ~0.18 → ~0.1–0.12 expected from fbank/FFT + vectorizing non-linear kernels; reported separately, never traded for GPU correctness. | Medium |
+
+### Recommended first experiments (cheap probes before implementation)
+
+1. **Occupancy probe on existing kernels**: change WMMA launch grid from 1024
+   to 2048/4096 workgroups (cube grid still grid-strides over tasks) and
+   measure FF1/q/CTC isolated `dispatch_complete`; check compile-report VGPR/occupancy
+   and full request. Confirms whether resident-wave shortage (vs tile traffic)
+   limits the 1024-wave grid.
+2. **NTiles=2/4 prototype** in `granite_linear_tile` (one wave computes 2/4
+   adjacent N tiles per k-step, reusing A fragments) with register/occupancy
+   report; verify against existing unit fixtures and compare logical A+B
+   traffic reduction (expected AI 12.7→21/32 FLOP/B).
+3. **Small-M routing probe**: select `linear_vec_dynamic` for gfx11 `tokens <
+   16` (already in-tree for non-gfx11) and measure `short_1s` RTF; expected
+   to confirm the memory-traffic model.
+4. **Attention sketch**: fuse scores→softmax→values for block 128 using LDS
+   for probabilities and lane-stride key QK, preserving relative bias; compare
+   against existing `attn_expected` fixture and full transcripts.
+5. **Fbank FFT prototype**: 512-point real FFT + existing mel filters; compare
+   `fbank_expected_{1s,odd}` fixtures; measure 30 s fbank p50.
+6. **Cold-cache/server profile**: add a rotating weight read / cold-cache
+   serving run or collect Loom/runtime counters if available, to replace the
+   analytical DRAM vs L2 attribution with measured traffic before larger tile
+   changes.
+
+Priority order for implementation: **#1/#3 (GEMM reuse/occupancy and
+attention) → #2 small-M routing → #4 FFT fbank → #5/#6 micro-fusions #7
+dispatch**. The memory-traffic model says the biggest wins come from reducing
+repeated weight/activation tile loads and improving resident-wave latency
+hiding, not from reducing arithmetic operation count.

@@ -49,6 +49,7 @@ program/model/weights.loom       identity weight-preparation policy
 program/service/recognition/     recognition ABI 1 prepare/control programs
 docs/porting-notes.md            numerical contract, validation record, limits
 docs/cxx-authoring-notes.md      C++ authoring/A-B and GPU-validation notes
+docs/roofline-optimization.md    calculated roofline/memory-traffic model + optimization opportunities
 test/                            kernel unit checks + fixtures, benchmark runner,
                                  stdlib-only smoke/boundary/bench scripts
 tools/verify_checkpoint.py       pinned snapshot size/hash verifier
