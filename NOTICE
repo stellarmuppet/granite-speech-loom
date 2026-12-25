@@ -1,0 +1,22 @@
+# Attribution and provenance
+
+This repository is an independently owned Loom model package scaffold for
+`ibm-granite/granite-speech-5.0-470m-turboctc` (checkpoint revision
+`b8e0718e5b6d70b2e079add8a07c7689c95b89f1`).
+
+The model weights are not part of this repository. They are distributed by
+the IBM Granite team under Apache-2.0:
+
+- https://huggingface.co/ibm-granite/granite-speech-5.0-470m-turboctc
+
+Reference semantics are to be verified by the porting agent against the
+publisher's `transformers` implementation (Granite Speech 5.0 / TurboCTC
+family, `transformers>=5.16`) and model card/technical report.
+
+The package targets the Loom recognition service ABI 1 from `ROCm/hrx-system`
+at `ca2bea57ff`, plus the C++ frontend facade commit `ad1e21cf40` on
+`stellarmuppet/hrx-system` branch `main` (proposed upstream as draft PR
+[ROCm/hrx-system#4256](https://github.com/ROCm/hrx-system/pull/4256), tracked
+in [ROCm/hrx-system#4255](https://github.com/ROCm/hrx-system/issues/4255)).
+New files in this repository are published under Apache-2.0; adapted files
+from other packages keep their original headers.
