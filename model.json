@@ -58,6 +58,9 @@
             },
             {
               "path": "program/model/model_math.h"
+            },
+            {
+              "path": "program/model/granite_fft.h"
             }
           ]
         }

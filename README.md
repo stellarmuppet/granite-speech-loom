@@ -216,10 +216,10 @@ GPU (W7900, 204 W cap, `--pool_backing=elastic --memory_bytes=2gib
 
 | Case | Audio | GPU cold TTFS | GPU warm TTFS p50 / p95 | GPU RTF p50 | WER |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `short_1s` (en) | 1.0 s | 34.8 ms | 7.7 / 8.1 ms | 0.008 | 0.0000 |
-| `med_8s` (en) | 8.0 s | 15.9 ms (fresh 106.2 ms) | 15.0 / 15.2 ms | 0.002 | 0.1000 |
-| `asr_en` (en) | 15.05 s | 35.6 ms | 32.0 / 32.8 ms | 0.002 | 0.0278 |
-| `long_20s` (en) | 20.0 s | 29.2 ms | 24.1 / 24.5 ms | 0.001 | 0.0278 |
+| `short_1s` (en) | 1.0 s | 11.0 ms | 7.9 / 8.2 ms | 0.008 | 0.0000 |
+| `med_8s` (en) | 8.0 s | 13.7 ms (fresh 106.2 ms) | 14.3 / 14.7 ms | 0.002 | 0.1000 |
+| `asr_en` (en) | 15.05 s | 31.1 ms | 30.2 / 32.4 ms | 0.002 | 0.0278 |
+| `long_20s` (en) | 20.0 s | 21.0 ms | 21.9 / 23.1 ms | 0.001 | 0.0278 |
 
 CPU (`--device=task --pool_backing=fixed --workers=8 --preset=cpu`):
 
@@ -243,7 +243,11 @@ Optimization `sw-gra.12.3` fused block relative-position attention (four query
 tokens/head per workgroup, Q/probabilities in registers/2 KiB LDS, shared
 K/V, BF16x4 loads), cutting isolated attention 450.2→71.9 us (6.3×) and full
 serving A/B med 16.36→14.50 ms, asr 34.99→31.64 ms, long 29.85→24.29 ms; WER
-stayed 0.0430. Earlier baseline numbers and full roofline analysis are in
+stayed 0.0430. Optimization `sw-gra.12.4` replaced the gfx11 direct-DFT
+fbank with the adapted benvanik workgroup 512-point real FFT
+(`program/model/granite_fft.h`), cutting isolated 30 s fbank 2,928.9→29.7 µs
+(~101×) and final serving to the numbers above (x86 direct-DFT fallback
+retained). Earlier baseline numbers and full roofline analysis are in
 `docs/roofline-optimization.md`. The CPU path is a portable vectorized
 task-device path (~0.18 RTF, about 5.5× faster than real time).
 
@@ -264,7 +268,7 @@ correctness checks passed; 375-token production shapes, 30 s fbank, plus
 
 | Kernel | Workload | p50 | p90 |
 | --- | --- | ---: | ---: |
-| `granite_fbank_power` | 3000 frames / 30 s | 2928.9 µs | 2941.2 µs |
+| `granite_fbank_power` | 3000 frames / 30 s | **28.8 µs** | 30.8 µs |
 | `granite_layernorm` | 375 tokens × 1024 | 4.3 µs | 6.0 µs |
 | `granite_attn_weights` (oracle) | 375 tokens, 8 heads | 259.2 µs | 265.0 µs |
 | `granite_attn_values` (oracle) | 375 tokens, 8 heads | 192.0 µs | 195.8 µs |
@@ -292,11 +296,11 @@ current optimized wave-1 package) for overlapping fixtures:
 
 | Model | Weights | Languages | `med_8s` TTFS p50 (GPU) | `long_20s` TTFS p50 (GPU) | CPU RTF `med_8s` / `long_20s` | `med_8s` / `long_20s` WER |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| Granite Speech 5.0 470M TurboCTC | 0.95 GB | 7 (+ no Chinese) | 15.0 ms | 24.1 ms | 0.178 / 0.182 | 0.1000 / 0.0278 |
+| Granite Speech 5.0 470M TurboCTC | 0.95 GB | 7 (+ no Chinese) | 14.3 ms | 21.9 ms | 0.178 / 0.182 | 0.1000 / 0.0278 |
 | Qwen3-ASR-1.7B (optimized wave-1) | 4.08 GB | 52 + language ID | 232.2 ms | 423.6 ms | 1.902 / 1.722 | 0.0500 / 0.0278 |
 | Moonshine Streaming Tiny | ~0.1–0.2 GB | English | not re-measured | not re-measured | not re-measured | not re-measured |
 
-Granite is ~15×/18× lower GPU TTFS (`med_8s`/`long_20s`) and ~10× lower CPU RTF than Qwen3-ASR on the
+Granite is ~16×/19× lower GPU TTFS (`med_8s`/`long_20s`) and ~10× lower CPU RTF than Qwen3-ASR on the
 overlapping 8 s/20 s fixtures at ~4.3× smaller weight footprint, with slightly
 higher WER on `med_8s` (filler `hm`/`mhm` vs `Hmm.`, `in` vs `and`) and equal
 WER on `long_20s`; Qwen covers 52 languages including Chinese and language
@@ -332,7 +336,9 @@ registration on this toolchain), so no Moonshine latency/WER number is claimed.
 
 ## Attribution and license
 
-The model weights are distributed by IBM under Apache-2.0. See
-[`NOTICE`](NOTICE) and [`LICENSE`](LICENSE) and the
+The model weights are distributed by IBM under Apache-2.0. `program/model/granite_fft.h`
+adapts IREE Authors experimental FFT helpers (Apache-2.0 LLVM exception) from
+`upstream/users/benvanik/loom/fft-hardening`; see [`NOTICE`](NOTICE) and
+[`LICENSE`](LICENSE) and the
 [`docs/porting-notes.md`](docs/porting-notes.md) checkpoint identity/provenance
 section (revision, archive path, checksums, upstream reference code).

@@ -295,7 +295,7 @@ because the installed torchaudio binary was ABI-incompatible with torch
 - 57 kernel roots (`granite.cxx`, including direct/bench wrappers) compiled
   for `amdgpu:gfx11-generic` (`amdgpu-hsaco`) and `x86:avx2` with **0 errors
   / 0 warnings** (114 summary compile reports under git-ignored
-  `scratch/compile_reports_opt3/`); command program registration compiles 1
+  `scratch/compile_reports_opt4/`); command program registration compiles 1
   command / 43 kernels with 0 warnings / 0 errors.
 - 6 VM control roots (`recognition_prepare_v1`,
   `recognition_prepare_request_v1`, `recognition_prepare_work_v1`,
@@ -308,10 +308,12 @@ because the installed torchaudio binary was ABI-incompatible with torch
   validated CPU target. This repeats the human-accepted wave-1 Qwen3-ASR
   exception rather than silently dropping the scalar target.
 - Representative gfx11 resources (summary reports): `granite_cmd_ff_lin1_t2`
-  72 VGPR / 36 SGPR / 75% occupancy / 5128 B; `granite_cmd_mid_in` 72 VGPR /
-  40 SGPR / 75% / 4328 B; `granite_cmd_softmax` 11 VGPR / 12 SGPR / 100% /
-  720 B; `granite_cmd_attn_w_t2` 12 VGPR / 26 SGPR / 100% / 1220 B; no
-  spills/materialized reloads on inspected kernels.
+  72 VGPR / 36 SGPR / 75% occupancy / 1024 B LDS; `granite_cmd_qkv_t2`
+  72 VGPR / 75% / 2048 B LDS (NT2/MT2); `granite_cmd_softmax` 11 VGPR /
+  12 SGPR / 100%; `granite_cmd_attn_t2` (fused attention) 44 VGPR /
+  32 SGPR / 100% / 2048 B LDS; `granite_cmd_fbank_power` (workgroup FFT)
+  37 VGPR / 68% / 5380 B LDS; no spills/materialized reloads on inspected
+  kernels.
 - Model card imports cleanly; `/v1/status` reports `kind: recognition`,
   endpoint `/v1/audio/transcriptions`, `tokenize: true`, registration ready.
 
@@ -321,12 +323,14 @@ because the installed torchaudio binary was ABI-incompatible with torch
   `--device=amdgpu://1`: `frontend_test.loom` 2 cases (1.0 s even and
   16160-sample/51-stacked-frame odd log-mel+delta+stacking vs HF
   `GraniteSpeech5FeatureExtractor`, atol/rtol 0.02 on BF16 features) and
-  `encoder_kernels_test.loom` 11 cases (LayerNorm small/wide; BF16 linear
+  `encoder_kernels_test.loom` 12 cases (LayerNorm small/wide; BF16 linear
   plain/SiLU/residual/scaled-residual on scalar and WMMA tile shapes
-  including an in-place aux==output tail-overlap regression; block
-  relative-position attention; GLU; pooling; depthwise conv + BatchNorm +
-  SiLU stride 1 and 2; vocabulary softmax; tie-breaking greedy CTC argmax)
-  pass on both targets (14 cases total, including small-M and NT2 linear plus fused attention).
+  including in-place aux==output tail-overlap regressions, 12-token small-M
+  and 32x64 NT2/MT2 cases; block relative-position attention weights/values
+  and fused attention; GLU; pooling; depthwise conv + BatchNorm + SiLU
+  stride 1 and 2; vocabulary softmax; tie-breaking greedy CTC argmax) pass
+  on both targets (14 cases total). Frontend FFT fixtures pass both targets
+  and GPU access sanitizer.
 - `--sanitizer=access` passes both suites on `amdgpu://1`; the task HAL
   backend rejects sanitizer runtime feature flags `0x3` (recorded backend
   limitation, same as Qwen3-ASR).
@@ -357,17 +361,21 @@ each token exactly once; added an in-place tail-overlap regression case to
 
 | Kernel | Workload | p50 µs | p90 µs |
 | --- | --- | ---: | ---: |
-| `granite_fbank_power` | 3000 frames / 30 s | 2928.6 | 2936.2 |
+| `granite_fbank_power` | 3000 frames / 30 s | 28.8 | 30.8 |
 | `granite_layernorm` | 375 tokens × 1024 | 4.4 | 5.7 |
 | `granite_attn_weights` (oracle) | 375 tokens, 8 heads | 259.2 | 265.0 |
 | `granite_attn_values` (oracle) | 375 tokens, 8 heads | 192.0 | 195.8 |
 | `granite_attn_fused` | 375 tokens, 8 heads | 71.9 | 73.3 |
-| `bench_linear_ff1` | 375 tokens, 1024→4096 SiLU | 147.0 | 147.6 |
-| `bench_linear_q` | 375 tokens, 1024→1024 | 41.8 | 42.1 |
-| `bench_linear_ctc` | 375 tokens, 1024→16384 | 512.9 | 536.2 |
-| `granite_glu` | 375 tokens, 4096→2048 | 8.7 | 8.9 |
-| `granite_softmax_vocab` | 375 × 16384 | 256.7 | 257.3 |
-| `granite_ctc_argmax` | 375 × 16384 | 143.7 | 144.4 |
+| `bench_linear_ff1` | 375 tokens, 1024→4096 SiLU | 147.4 | 149.0 |
+| `bench_linear_mid_in` | 375 tokens, 16384→1024 resid | 465.3 | 468.1 |
+| `bench_linear_q` | 375 tokens, 1024→1024 | 25.9 | 26.3 |
+| `bench_linear_ctc` | 375 tokens, 1024→16384 | 519.4 | 543.3 |
+| `bench_linear_ff1_12` | 12 tokens, 1024→4096 SiLU | 14.7 | 14.8 |
+| `bench_linear_q_12` | 12 tokens, 1024→1024 | 9.3 | 9.4 |
+| `bench_ctc_head_12` | 12 tokens, 1024→16384 | 142.0 | 146.4 |
+| `granite_glu` | 375 tokens, 4096→2048 | 8.6 | 8.7 |
+| `granite_softmax_vocab` | 375 × 16384 | 257.3 | 257.8 |
+| `granite_ctc_argmax` | 375 × 16384 | 143.8 | 144.3 |
 
 #### Full model test server — GPU and CPU
 
@@ -411,10 +419,10 @@ elastic weight activation, then 16.6 ms warm):
 
 | case | audio | cold ms | warm TTFS p50 / p95 ms | RTF p50 | WER |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `short_1s` | 1.0 s | 34.8 | 7.7 / 8.1 | 0.008 | 0.0000 |
-| `med_8s` | 8.0 s | 15.9 (fresh 106.2) | 15.0 / 15.2 | 0.002 | 0.1000 |
-| `asr_en` | 15.05 s | 35.6 | 32.0 / 32.8 | 0.002 | 0.0278 |
-| `long_20s` | 20.0 s | 29.2 | 24.1 / 24.5 | 0.001 | 0.0278 |
+| `short_1s` | 1.0 s | 11.0 | 7.9 / 8.2 | 0.008 | 0.0000 |
+| `med_8s` | 8.0 s | 13.7 (fresh 106.2) | 14.3 / 14.7 | 0.002 | 0.1000 |
+| `asr_en` | 15.05 s | 31.1 | 30.2 / 32.4 | 0.002 | 0.0278 |
+| `long_20s` | 20.0 s | 21.0 | 21.9 / 23.1 | 0.001 | 0.0278 |
 
 Weighted WER `0.0430`; all warm p50/p95 far below the 250/500 ms budget.
 Optimization `sw-gra.12.2` (small-M gfx11 path) replaced the `<16`-token
@@ -433,9 +441,16 @@ tokens/head per workgroup, Q/probabilities in registers + 2 KiB LDS, shared
 K/V, BF16x4 loads, portable single-lane fallback on x86; old kernels kept as
 oracle): isolated 375 fused 71.9 us vs 450.2 us separate (6.3x); alternating
 A/B serving med 16.36→14.50 ms, asr 34.99→31.64 ms, long 29.85→24.29 ms;
-weighted WER 0.0430 unchanged (GPU `med_8s` filler is now `hm`, matching CPU
-near-tie behavior). Baseline/analysis and probe details:
-`docs/roofline-optimization.md`.
+weighted WER 0.0430 unchanged (GPU `med_8s` filler near-tie flips between
+`hm`/`mhm`; WER unchanged). Optimization `sw-gra.12.4` adapted the benvanik
+workgroup 512-point real FFT helpers into `program/model/granite_fft.h` and
+replaced the gfx11 direct-DFT `granite_fbank_power` with a 64-thread
+workgroup FFT (LDS frame + 576-float padded bank); portable x86 direct-DFT
+fallback retained. Isolated 30 s fbank 2,928.9→28.8 us (~101x); final GPU
+serving p50/p95 short 7.9/8.2, med 14.3/14.7, asr 30.2/32.4, long 21.9/23.1
+ms; frontend fixtures pass both targets + GPU access sanitizer; WER 0.0430
+unchanged. Baseline/analysis and attribution details:
+`docs/roofline-optimization.md`, NOTICE.
 
 CPU task device (`--warm-repeats 1`; same manifest/references):
 
@@ -448,16 +463,16 @@ CPU task device (`--warm-repeats 1`; same manifest/references):
 
 Weighted WER is identical on GPU and CPU (`0.0430`). Transcript differences
 against ground truth and between targets are BF16 near-tie filler/punctuation
-choices: `short_1s` exact `Mm-hmm.`; `med_8s` GPU and CPU `hm ... but in his
-solo music.` vs ground truth `Hmm. ... but and his solo music.` (WER 0.10);
-`asr_en` `Mmhm Oh, ...` (WER 0.0278);
+choices: `short_1s` exact `Mm-hmm.`; `med_8s` GPU `mhm`/`hm` near-tie filler
+and CPU `hm ... but in his solo music.` vs ground truth `Hmm. ... but and his
+solo music.` (WER 0.10); `asr_en` `Mmhm Oh, ...` (WER 0.0278);
 `long_20s` trailing `..` and `but and` (WER 0.0278). All CPU/GPU transcripts
 were also checked against the float/BF16 HF reference on the same PCM
 (`scratch/granite_ref/`).
 
 Comparison: Qwen3-ASR-1.7B optimized wave-1 on the same host reports
 `med_8s` 232.2 ms p50 / 0.0500 WER, `long_20s` 423.6 ms p50 / 0.0278 WER,
-CPU RTF 1.902 / 1.722, 4.08 GB weights; Granite is ~15×/18× lower GPU TTFS
+CPU RTF 1.902 / 1.722, 4.08 GB weights; Granite is ~16×/19× lower GPU TTFS
 (`med_8s`/`long_20s`), ~10× lower CPU RTF, ~4.3× smaller, comparable WER (slightly worse on
 `med_8s`, equal on `long_20s`), but lacks Qwen's 52-language coverage /
 language ID / Chinese. Moonshine Streaming Tiny was not re-measured (same

@@ -10,6 +10,7 @@
 // relative-position block attention, and self-conditioned CTC head.
 
 #include "model_math.h"
+#include "granite_fft.h"
 
 // --- Log-mel front end ---------------------------------------------------
 
@@ -89,7 +90,7 @@ static loom::kernel::configuration config_fbank(Index count) {
   GRANITE_LAUNCH_1024();
 }
 
-[[loom::inline]] void fbank_power_body(
+[[loom::inline]] void fbank_power_direct_body(
     loom::type::buffer<const float> pcm_source, Offset pcm_offset,
     loom::type::buffer<const float> tables, loom::type::buffer<float> power,
     int sample_count, int eff_samples, int padded_frames) {
@@ -156,13 +157,122 @@ static loom::kernel::configuration config_fbank(Index count) {
   }
 }
 
-[[loom::kernel(config_fbank), loom::symbol("granite_fbank_power")]]
+LOOM_DEVICE LOOM_TEMPLATE_DECL("granite.fbank_power")
+void granite_fbank_power_impl(
+    loom::type::buffer<const float> pcm_source, Offset pcm_offset,
+    loom::type::buffer<const float> tables, loom::type::buffer<float> power,
+    int sample_count, int eff_samples, int padded_frames);
+
+LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_fbank_power_impl)
+[[loom::priority(1)]]
+void granite_fbank_power_fallback(
+    loom::type::buffer<const float> pcm_source, Offset pcm_offset,
+    loom::type::buffer<const float> tables, loom::type::buffer<float> power,
+    int sample_count, int eff_samples, int padded_frames) {
+  fbank_power_direct_body(pcm_source, pcm_offset, tables, power, sample_count,
+                          eff_samples, padded_frames);
+}
+
+LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_fbank_power_impl)
+[[loom::target(granite_gfx11_target), loom::priority(20)]]
+void granite_fbank_power_wave32(
+    loom::type::buffer<const float> pcm_source, Offset pcm_offset,
+    loom::type::buffer<const float> tables, loom::type::buffer<float> power,
+    int sample_count, int eff_samples, int padded_frames)
+    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  Index n_samples = loom::index::cast(sample_count);
+  Index eff = loom::index::cast(eff_samples);
+  Index frames = loom::index::cast(padded_frames);
+  loom::assume(loom::predicate::range(eff, kMinSamples, kMaxSamples));
+  loom::assume(loom::predicate::range(frames, 8, kMaxPaddedMel));
+  loom::assume(loom::predicate::range(n_samples, 0, kMaxSamples));
+  Index needed = (frames - Index{1}) * Index{kHopLength} + Index{1};
+  Index w = loom::index::max(eff, needed);
+  Index pcm_extent = loom::index::max(n_samples, Index{1});
+  auto pcm = loom::buffer::view<loom::type::dynamic>(
+      pcm_source, pcm_offset, loom::type::indices{pcm_extent});
+  auto tv = loom::buffer::view<kTablesFloats>(
+      loom::buffer::cast<const float>(tables), {});
+  auto pv = loom::buffer::view<loom::type::dynamic, kFftBins>(
+      power, loom::type::indices{frames});
+  LOOM_WORKGROUP float frame_samples[512];
+  LOOM_WORKGROUP float
+      fft_workspace[granite_fft::workgroup::workspace_elements<512>()];
+  LOOM_WORKGROUP float local_power[257];
+  const unsigned lane = loom::kernel::workitem::id.x;
+  const unsigned lanes = loom::kernel::workgroup::size.x;
+  const unsigned group = loom::kernel::workgroup::id.x;
+  const unsigned groups = loom::kernel::workgroup::count.x;
+  const unsigned frame_count = static_cast<unsigned>(padded_frames);
+  for (unsigned frame = group; frame < frame_count; frame = frame + groups) {
+    const Index f = Index{frame};
+    loom::assume(loom::predicate::lt(f, frames));
+    for (unsigned n = lane; n < 512u; n = n + lanes) {
+      float x = 0.0f;
+      if (n >= 56u && n < 456u) {
+        Index ni = Index{n};
+        Index j = f * Index{kHopLength} + ni - Index{kFftSize / 2};
+        Index mapped = j;
+        if (j < Index{0}) {
+          mapped = Index{0} - j;
+        } else if (j >= w) {
+          mapped = w * Index{2} - Index{2} - j;
+        }
+        if (mapped >= Index{0} && mapped < n_samples) {
+          loom::assume(loom::predicate::range(mapped, 0, kMaxSamples - 1));
+          loom::assume(loom::predicate::lt(mapped, pcm_extent));
+          Index u = ni - Index{kWindowOffset};
+          loom::assume(loom::predicate::range(u, 0, kWinLength - 1));
+          x = loom::view::load(pcm, mapped) * loom::view::load(tv, u);
+        }
+      }
+      frame_samples[n] = x;
+    }
+    loom::kernel::barrier<loom::memory_space::workgroup,
+                          loom::atomic::scope::workgroup,
+                          loom::atomic::ordering::acq_rel>();
+    granite_fft::workgroup::forward<512>(
+        granite_fft::workgroup::RealInput<float>{frame_samples},
+        granite_fft::workgroup::PowerOutput<float>{local_power},
+        fft_workspace);
+    loom::kernel::barrier<loom::memory_space::workgroup,
+                          loom::atomic::scope::workgroup,
+                          loom::atomic::ordering::acq_rel>();
+    for (unsigned k = lane; k < 257u; k = k + lanes) {
+      const Index ki = Index{k};
+      loom::assume(loom::predicate::range(ki, 0, kFftBins - 1));
+      loom::view::store(local_power[k], pv, f, ki);
+    }
+    loom::kernel::barrier<loom::memory_space::workgroup,
+                          loom::atomic::scope::workgroup,
+                          loom::atomic::ordering::acq_rel>();
+  }
+}
+
+[[loom::inline]] void fbank_power_stage_body(
+    loom::type::buffer<const float> pcm_source, Offset pcm_offset,
+    loom::type::buffer<const float> tables, loom::type::buffer<float> power,
+    int sample_count, int eff_samples, int padded_frames) {
+  loom::template_apply<granite_fbank_power_impl>(
+      pcm_source, pcm_offset, tables, power, sample_count, eff_samples,
+      padded_frames);
+}
+
+static loom::kernel::configuration config_fbank_power_kernel(Index count) {
+  (void)count;
+  unsigned wg = loom::target::subgroup::size();
+  unsigned width = (wg == 1u) ? 1u : (wg < 64u ? 64u : wg);
+  return {{1024u, 1u, 1u}, {width, 1u, 1u}};
+}
+
+[[loom::kernel(config_fbank_power_kernel),
+  loom::symbol("granite_fbank_power")]]
 void granite_fbank_power(loom::type::buffer<const float> pcm,
                          loom::type::buffer<const float> tables,
                          loom::type::buffer<float> power, int sample_count,
                          int eff_samples, int padded_frames) {
-  fbank_power_body(pcm, Offset{0}, tables, power, sample_count, eff_samples,
-                   padded_frames);
+  fbank_power_stage_body(pcm, Offset{0}, tables, power, sample_count,
+                         eff_samples, padded_frames);
 }
 
 [[loom::inline]] void fbank_mel_body(
@@ -346,16 +456,24 @@ void granite_fbank_features(loom::type::buffer<const float> norm_mel,
 
 // --- Command wrappers: front end ----------------------------------------
 
-[[loom::kernel(config_cmd), loom::symbol("granite_cmd_fbank_power")]]
+static loom::kernel::configuration config_cmd_fbank_power() {
+  unsigned wg = loom::target::subgroup::size();
+  unsigned width = (wg == 1u) ? 1u : (wg < 64u ? 64u : wg);
+  return {{1024u, 1u, 1u}, {width, 1u, 1u}};
+}
+
+[[loom::kernel(config_cmd_fbank_power),
+  loom::symbol("granite_cmd_fbank_power")]]
 void granite_cmd_fbank_power(loom::type::buffer<unsigned char> work,
                              loom::type::buffer<const float> tables,
                              loom::type::buffer<float> power) {
   int sample_count = work_word(work, kWorkSamplesWord);
   int eff_samples = work_word(work, kWorkEffSamples);
   int padded_frames = work_word(work, kWorkPaddedMel);
-  fbank_power_body(loom::buffer::cast<const float>(work),
-                   Offset{static_cast<unsigned long long>(kWorkPcmOffset)},
-                   tables, power, sample_count, eff_samples, padded_frames);
+  fbank_power_stage_body(
+      loom::buffer::cast<const float>(work),
+      Offset{static_cast<unsigned long long>(kWorkPcmOffset)}, tables, power,
+      sample_count, eff_samples, padded_frames);
 }
 
 [[loom::kernel(config_cmd), loom::symbol("granite_cmd_fbank_mel")]]

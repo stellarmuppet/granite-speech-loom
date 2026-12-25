@@ -20,3 +20,11 @@ at `ca2bea57ff`, plus the C++ frontend facade commit `ad1e21cf40` on
 in [ROCm/hrx-system#4255](https://github.com/ROCm/hrx-system/issues/4255)).
 New files in this repository are published under Apache-2.0; adapted files
 from other packages keep their original headers.
+
+`program/model/granite_fft.h` adapts the experimental composable real FFT
+helpers from the IREE Authors (Apache-2.0 with LLVM Exceptions), branch
+`upstream/users/benvanik/loom/fft-hardening` of `ROCm/hrx-system`
+(`experimental/fft/`: `geometry.h`, `complex_stages.h`,
+`workgroup_geometry.h`, `workgroup.h`, `workgroup_edges.h`). Only the real
+forward workgroup transform and real/power edge storage used by the log-mel
+front end are retained; the original license header is preserved.
