@@ -340,7 +340,7 @@ The port, optimization pass, validation runs, benchmarks, and documentation
 for this session were generated with **DeepSeek V4.1 Flash 1214**
 (`deepseek/deepseek-v4.1-flash-1214`) through
 [OpenRouter](https://openrouter.ai/). For the record, the OpenRouter dashboard
-reports the token cost of this session as **$1.38**.
+reports the token cost of this session as **$1.31**.
 
 ## Attribution and license
 
