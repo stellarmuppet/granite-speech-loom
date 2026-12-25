@@ -1,9 +1,8 @@
 # Granite Speech 5.0 470M TurboCTC porting notes
 
-Status: **implementation + validation in progress** (2026-12-25). The
-numerical contract below was pinned against the pinned checkpoint and the
-upstream `transformers` `granite_speech5` implementation before kernels were
-written.
+Status: **validated** (2026-12-25). The numerical contract below was pinned
+against the pinned checkpoint and the upstream `transformers`
+`granite_speech5` implementation before kernels were written.
 
 ## Checkpoint identity
 
@@ -128,8 +127,8 @@ written.
      fused residual add BF16).
   3. conv module on `norm_conv(x)`:
      - `pointwise_lin1`: Linear 1024 -> 4096 + bias.
-     - `glu(dim=-1)`: `a * sigmoid(b)` splitting 4096 into two 1024? No:
-       halves of 4096 -> 2048: `a = first 2048`, `b = second 2048`,
+     - `glu(dim=-1)`: splits the last dimension 4096 into two equal halves
+       of 2048 (`a = first 2048`, `b = second 2048`) and computes
        `out = a * sigmoid(b)` (BF16 inputs from linear, F32 sigmoid, BF16
        output).
      - attention mask zeroing (all ones for single-clip service; applied for
@@ -251,21 +250,232 @@ written.
 
 ## Validation record
 
-To be added with dated evidence: compile reports (gfx11 + x86:avx2, 0
-warnings/errors), unit + access sanitizer, isolated kernel benchmarks,
-full-model `loom-serve` smoke/boundary on both targets, `loom-fetch` flow,
-WER on local fixtures vs Qwen3-ASR/Moonshine, TTFS p50/p95 on W7900, CPU RTF,
-peak memory, warmup.
+### 2026-12-25, model commit bbce007 (+ docs commit), hrx-system @ ad1e21cf40
 
-## Remaining limits
+Environment: AMD Radeon PRO W7900 GPU 1 (`amdgpu://1`,
+`amdgpu:gfx11-generic`, 204 W board power cap active, `runpm=0`), AMD Ryzen
+Threadripper 3970X (64 threads, x86-64 AVX2), Loom tip-of-tree from
+`stellarmuppet/hrx-system` `main` @ `ad1e21cf40`
+(`/home/stella/workspace/venvs/hrx-serve/bin`). Checkpoint
+`ibm-granite/granite-speech-5.0-470m-turboctc` @
+`b8e0718e5b6d70b2e079add8a07c7689c95b89f1` (verified local NVMe copy; archived
+read-only at `/archive/checkpoints/huggingface/ibm-granite/granite-speech-5.0-470m-turboctc/b8e0718e5b6d70b2e079add8a07c7689c95b89f1/`).
+GPU activities ran under the workspace GPU 1 lock
+(`gpu-lock run --owner porting-granite --bead sw-gra.6 --mode
+functional|benchmark`), MOTD revision
+`cb4be2b369f99ee3b21342f072439c0e8afc5743473de88cd2c9cdb37b0dbe39` read
+(current revision was already acknowledged by the workspace lead; no
+non-roster agent identity exists for `sw-agent motd ack`). Reference oracle:
+`transformers` 5.27.1 + torch 2.16.0 CPU on the pinned snapshot (with a
+bit-exact PyTorch replica of torchaudio `MelSpectrogram`/`compute_deltas`
+because the installed torchaudio binary was ABI-incompatible with torch
+2.16). Offline reference fixtures live under the git-ignored workspace
+`scratch/granite_ref/` and `scratch/audio/`.
+
+#### Checkpoint intake / provenance
+
+- `tools/verify_checkpoint.py` verifies 14 files, 949,344,542 bytes,
+  `model.safetensors` sha256
+  `5b569c3744c42a9172ac976881539926b66176d03fbaaa3c51b5d2960067f6fc`,
+  `tokenizer.json` sha256
+  `a1c3ca763ce0690faf0df3456365358547acfdf766122c9e4a69be8e8708042e`;
+  `hf cache verify --fail-on-missing-files` checked 14 files.
+- Publisher-original files staged under `/archive/staging/`, verified,
+  promoted read-only (no write bits), checksum file
+  `/archive/manifests/checksums/ibm-granite__granite-speech-5.0-470m-turboctc__b8e0718e.sha256`,
+  manifest record appended to `/archive/manifests/assets.jsonl`. License
+  Apache-2.0 (README metadata; 2026-10-21 multilingual 7-language release,
+  not the earlier English-only / NC variants).
+- `model.json.lock` generated with `loom-fetch model.json --update-lock
+  --all-variants --offline --origin=checkpoint=<local verified dir>` (asset
+  scope; 2 files: model.safetensors + tokenizer.json with sizes/sha256).
+
+#### Static / compile
+
+- 59 kernel roots (`granite.cxx`, including direct/bench wrappers) compiled
+  for `amdgpu:gfx11-generic` (`amdgpu-hsaco`) and `x86:avx2` with **0 errors
+  / 0 warnings** (118 summary compile reports under git-ignored
+  `scratch/compile_reports_final/`); command program registration compiles 1
+  command / 46 kernels with 0 warnings / 0 errors.
+- 6 VM control roots (`recognition_prepare_v1`,
+  `recognition_prepare_request_v1`, `recognition_prepare_work_v1`,
+  `recognition_prepare_batch_v1`, `recognition_generate_v1`,
+  `recognition_complete_v1`) compiled for `vm:core` with status OK.
+- `x86:scalar` baseline is blocked by the same compiler math policy gap
+  `LOWERING/034` (missing target math policy for `x86.scalar.core` when
+  legalizing `scalar.subf`/`vector.addf`, e.g. `granite_mel_tables`,
+  `granite_layernorm`, `granite_cmd_fbank_power`); `x86:avx2` is the
+  validated CPU target. This repeats the human-accepted wave-1 Qwen3-ASR
+  exception rather than silently dropping the scalar target.
+- Representative gfx11 resources (summary reports): `granite_cmd_ff_lin1_t2`
+  72 VGPR / 36 SGPR / 75% occupancy / 5128 B; `granite_cmd_mid_in` 72 VGPR /
+  40 SGPR / 75% / 4328 B; `granite_cmd_softmax` 11 VGPR / 12 SGPR / 100% /
+  720 B; `granite_cmd_attn_w_t2` 12 VGPR / 26 SGPR / 100% / 1220 B; no
+  spills/materialized reloads on inspected kernels.
+- Model card imports cleanly; `/v1/status` reports `kind: recognition`,
+  endpoint `/v1/audio/transcriptions`, `tokenize: true`, registration ready.
+
+#### Kernel unit suite (both targets)
+
+- `test/run_loom_unit.py --loom-bin-dir=... --device=task` and
+  `--device=amdgpu://1`: `frontend_test.loom` 2 cases (1.0 s even and
+  16160-sample/51-stacked-frame odd log-mel+delta+stacking vs HF
+  `GraniteSpeech5FeatureExtractor`, atol/rtol 0.02 on BF16 features) and
+  `encoder_kernels_test.loom` 11 cases (LayerNorm small/wide; BF16 linear
+  plain/SiLU/residual/scaled-residual on scalar and WMMA tile shapes
+  including an in-place aux==output tail-overlap regression; block
+  relative-position attention; GLU; pooling; depthwise conv + BatchNorm +
+  SiLU stride 1 and 2; vocabulary softmax; tie-breaking greedy CTC argmax)
+  pass on both targets (13 cases total).
+- `--sanitizer=access` passes both suites on `amdgpu://1`; the task HAL
+  backend rejects sanitizer runtime feature flags `0x3` (recorded backend
+  limitation, same as Qwen3-ASR).
+- Reference fixture generation matched `GraniteSpeech5FeatureExtractor`
+  bit-for-bit in the pure-PyTorch prototype; kernel fixtures are committed
+  under `test/loom/fixtures/`.
+
+#### GPU validation finding / fix
+
+Initial GPU serving exposed corrupted tail tokens on clips with >32 encoder
+frames while CPU transcripts matched the HF reference exactly. Root cause:
+the gfx11 WMMA `MTiles=4` linear path clamped tail tile origins backward to
+`tokens-16` but published every row `>= tok_base`; overlapping tail tiles
+were therefore republished, and for residual epilogues using in-place
+`aux == output` (`hidden` residual) tokens in the overlap had the residual
+added twice (BF16). Fixed by publishing each 16-token tile against its
+intended lower bound `want = tok_base + {0,16,32,48}` so tile windows cover
+each token exactly once; added an in-place tail-overlap regression case to
+`encoder_kernels_test.loom`. Re-validated on GPU clips 1.0/1.2/1.5/1.7/2.0/
+3.0/4.0 s and the full suite: all match the reference.
+
+#### Isolated kernel benchmarks (idle GPU)
+
+`test/run_loom_bench.py --device=amdgpu://1
+--target=amdgpu:gfx11-generic --measure=dispatch_complete --batch-size=32
+--max-batches=50` (10/10 benchmarks, 10/10 correctness samples passed;
+`scratch/bench_kernels.json`; 375-token production shapes):
+
+| Kernel | Workload | p50 µs | p90 µs |
+| --- | --- | ---: | ---: |
+| `granite_fbank_power` | 3000 frames / 30 s | 2928.6 | 2936.2 |
+| `granite_layernorm` | 375 tokens × 1024 | 4.4 | 5.7 |
+| `granite_attn_weights` | 375 tokens, 8 heads | 258.1 | 263.4 |
+| `granite_attn_values` | 375 tokens, 8 heads | 190.0 | 195.7 |
+| `bench_linear_ff1` | 375 tokens, 1024→4096 SiLU | 147.0 | 147.6 |
+| `bench_linear_q` | 375 tokens, 1024→1024 | 41.8 | 42.1 |
+| `bench_linear_ctc` | 375 tokens, 1024→16384 | 512.9 | 536.2 |
+| `granite_glu` | 375 tokens, 4096→2048 | 8.7 | 8.9 |
+| `granite_softmax_vocab` | 375 × 16384 | 256.7 | 257.3 |
+| `granite_ctc_argmax` | 375 × 16384 | 143.7 | 144.4 |
+
+#### Full model test server — GPU and CPU
+
+- GPU: `loom-serve --device=amdgpu://1 --pool_backing=elastic
+  --memory_bytes=2gib --workers=8 --model=model.json --preset=default
+  --listen=127.0.0.1:18095`. Registration cold prepare ~0.62 s; first
+  request elastic parameter activation: parameters reserved/committed
+  `946,249,728` B (902.4 MiB); pool retained reserved `1,026,088,960` B,
+  committed/peak `1,080,467,456` B (~1.01 GiB); workspace committed
+  79,826,944 B fresh (84,066,304 B after full suite).
+- CPU: `loom-serve --device=task --pool_backing=fixed --workers=8
+  --model=model.json --preset=cpu --listen=127.0.0.1:18091`. Registration
+  ~0.60 s; fixed backing with 946,249,728 B active parameters + ~80 MiB
+  workspace.
+- `test/smoke_asr.py` passes on both targets: status/model metadata,
+  tokenizer `/detokenize` oracle `[13414,945,986,7376,945,952]` ->
+  `Mm-hmm.`, 1 s English transcript exact `Mm-hmm.` (with advisory
+  `language=English` hint accepted), text response format, 15 s English
+  transcription WER 0.0278 vs ground truth with expected key phrases,
+  1 s silence -> empty transcript (`nospeech`/blank collapse), unsupported
+  `language=Chinese` -> HTTP 400 with model still ready, non-empty `prompt`
+  -> HTTP 400 with model still ready.
+- `test/asr_boundary.py` passes on both targets: empty WAV (0 frames) -> 200
+  empty, 1 s silence -> 200 empty, maximum 480,000 frames (30 s) -> 200 with
+  `input_frames=480000` (exercises full T=1500/T1=375 encoder), 480,001
+  frames -> HTTP 400 and model remains ready, client disconnect mid-request
+  followed by healthy transcript on next request.
+- `loom-fetch` materialization flow: `loom-fetch model.json --preset=default
+  --offline --no-lock --origin=checkpoint=<local verified dir>
+  --output=scratch/fetched` produced a relocatable card + weights/tokenizer;
+  the fetched card passed `test/smoke_asr.py` on both CPU (`--device=task`,
+  `--preset=default`) and GPU (`amdgpu://1`, elastically backed). The fetched
+  card retains only the selected preset (`default`). Network fetch was not
+  exercised; lockfile generation used the offline local origin.
+
+#### Quality and latency (`test/bench_asr.py`, concurrency 1)
+
+GPU W7900 (`--warm-repeats 5` after smoke warmup; fresh-model GPU cold for
+`med_8s` separately measured at 106.2 ms wall / 102.3 ms server including
+elastic weight activation, then 16.6 ms warm):
+
+| case | audio | cold ms | warm TTFS p50 / p95 ms | RTF p50 | WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `short_1s` | 1.0 s | 34.8 | 31.7 / 31.8 | 0.032 | 0.0000 |
+| `med_8s` | 8.0 s | 15.9 (fresh 106.2) | 15.7 / 16.5 | 0.002 | 0.1000 |
+| `asr_en` | 15.05 s | 35.6 | 35.9 / 36.7 | 0.002 | 0.0278 |
+| `long_20s` | 20.0 s | 29.2 | 30.0 / 31.0 | 0.001 | 0.0278 |
+
+Weighted WER `0.0430`; all warm p50/p95 far below the 250/500 ms budget.
+`short_1s` is slower than `med_8s` because `T1=12 < 16` takes the scalar
+GEMM fallback on gfx11 (follow-up: use the vectorized fallback or safe
+masked MTiles1 for small token counts).
+
+CPU task device (`--warm-repeats 1`; same manifest/references):
+
+| case | audio | cold ms | warm TTFS p50 ms | RTF p50 | WER |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `short_1s` | 1.0 s | 180.2 | 194.4 | 0.194 | 0.0000 |
+| `med_8s` | 8.0 s | 1445.6 | 1419.8 | 0.177 | 0.1000 |
+| `asr_en` | 15.05 s | 2679.9 | 2674.1 | 0.178 | 0.0278 |
+| `long_20s` | 20.0 s | 3580.3 | 3581.9 | 0.179 | 0.0278 |
+
+Weighted WER is identical on GPU and CPU (`0.0430`). Transcript differences
+against ground truth and between targets are BF16 near-tie filler/punctuation
+choices: `short_1s` exact `Mm-hmm.`; `med_8s` GPU `mhm ... but in his solo
+music.` / CPU `hm ... but in his solo music.` vs ground truth `Hmm. ... but
+and his solo music.` (WER 0.10); `asr_en` `Mmhm Oh, ...` (WER 0.0278);
+`long_20s` trailing `..` and `but and` (WER 0.0278). All CPU/GPU transcripts
+were also checked against the float/BF16 HF reference on the same PCM
+(`scratch/granite_ref/`).
+
+Comparison: Qwen3-ASR-1.7B optimized wave-1 on the same host reports
+`med_8s` 232.2 ms p50 / 0.0500 WER, `long_20s` 423.6 ms p50 / 0.0278 WER,
+CPU RTF 1.902 / 1.722, 4.08 GB weights; Granite is ~14× lower GPU TTFS,
+~10× lower CPU RTF, ~4.3× smaller, comparable WER (slightly worse on
+`med_8s`, equal on `long_20s`), but lacks Qwen's 52-language coverage /
+language ID / Chinese. Moonshine Streaming Tiny was not re-measured (same
+caveat as wave-1; cached Moonshine package fails CPU registration on this
+toolchain), so no Moonshine latency/WER number is claimed.
+
+#### Caveats
+
+- WER fixture set is four short local English clips (informal sanity check,
+  not a corpus evaluation); multilingual quality was not separately scored.
+- Client wall time and server `service_ms` agree within ~0.1–0.5% on these
+  runs; GPU numbers are 204 W-capped; concurrency 1 only.
+- BF16 rounding gives small filler/punctuation variance across targets and
+  references; no token/transcript correctness issue observed on fixtures.
+- Task HAL backend rejects sanitizer feature flags; CPU sanitizer not run.
+- `x86:scalar` baseline blocked by `LOWERING/034` (accepted wave-1 precedent;
+  evidence above). `x86:avx2` required.
+- Engine A HTTP path only: finite upload cold encode; no streaming partials.
+
+## Remaining limits and follow-ups
 
 - v0 is full-context cold encode + CTC at utterance commit; no partial
-  transcripts, no streaming cache, no activity/timestamps/diarization/word
-  alignment.
-- 7 supported languages only (Chinese/Korean etc. are not supported; they
-  are out of the model's training data).
+  transcripts, no cached-prefix/streaming state, no activity/timestamps/
+  diarization/word alignment. Source/control follow the continuing-input ABI
+  (explicit EOF, bounded snapshots, sample clock) so cached-prefix streaming
+  remains a later source/host optimization; do not claim it now.
+- 7 supported languages only (En/Fr/De/Es/Pt/It/Ja; no Chinese/Korean etc.).
 - No decoder loop / KV cache; no language forcing or prompt conditioning.
-- Max recording length 30 s (480,000 samples) in the initial preset; longer
-  uploads are rejected.
-- `x86:scalar` compiler gap (LOWERING/034) is being checked; `x86:avx2` is
-  the validated CPU target.
+- Max recording length 30 s (480,000 samples); inputs <70 ms are zero-padded
+  to 70 ms (reference feature extractor fails below 1120 samples).
+- `x86:scalar` compiler gap (`LOWERING/034`); `x86:avx2` validated.
+- GPU short-input (`T1 < 16`, ~<1.3 s) scalar GEMM fallback is slower than
+  longer inputs; vectorized small-token fallback is a follow-up.
+- Large vocabulary projections (`out`/`ctc_head` 16384×1024 and `out_mid`
+  1024×16384) and vocab softmax dominate kernel time at T1=375; further
+  fusion/optimization is possible but current TTFS is well inside budget.
+- Moonshine baseline comparison not measured; multilingual WER corpus
+  evaluation remains a follow-up.
