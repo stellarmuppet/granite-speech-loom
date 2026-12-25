@@ -1,0 +1,117 @@
+// Isolated production-shape kernel benchmarks. Run through test/run_loom_bench.py
+// (which imports test/loom/bench_kernels.cxx and merges this body).
+
+kernel.decl @granite_fbank_power(%frames: index) launch(%pcm: buffer, %tables: buffer, %power: buffer, %sample_count: i32, %eff_samples: i32, %padded_frames: i32)
+kernel.decl @granite_layernorm(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
+kernel.decl @granite_attn_weights(%tokens: index) launch(%q: buffer, %k: buffer, %rel: buffer, %weights: buffer, %tokens: index)
+kernel.decl @granite_attn_values(%tokens: index) launch(%weights: buffer, %v: buffer, %output: buffer, %tokens: index)
+kernel.decl @bench_linear_ff1(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @bench_linear_q(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @bench_linear_ctc(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @granite_glu(%tokens: index) launch(%input: buffer, %output: buffer, %tokens: index)
+kernel.decl @granite_softmax_vocab(%tokens: index) launch(%logits: buffer, %probs: buffer, %tokens: index)
+kernel.decl @granite_ctc_argmax(%tokens: index) launch(%logits: buffer, %output_words: buffer, %tokens: index)
+
+check.case public @bench_fbank_power {
+  %pcm = check.generate.fill value(0.125) : tensor<480000xf32>
+  %tables = check.generate.fill value(0.01) : tensor<284128xf32>
+  %power = check.generate.fill value(0.0) : tensor<771000xf32>
+  %frames = check.literal value(3000) : index
+  %samples = check.literal value(480000) : i32
+  %padded = check.literal value(3000) : i32
+  kernel.launch @granite_fbank_power[%frames](%pcm, %tables, %power, %samples, %samples, %padded) : [index](tensor<480000xf32>, tensor<284128xf32>, tensor<771000xf32>, i32, i32, i32)
+  check.return
+}
+
+check.case public @bench_enc_layernorm {
+  %tokens = check.literal value(375) : index
+  %input = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %weight = check.generate.fill value(1.0) : tensor<1024xbf16>
+  %bias = check.generate.fill value(0.0) : tensor<1024xbf16>
+  %output = check.generate.fill value(0.0) : tensor<375x1024xbf16>
+  kernel.launch @granite_layernorm[%tokens](%input, %weight, %bias, %output, %tokens) : [index](tensor<375x1024xbf16>, tensor<1024xbf16>, tensor<1024xbf16>, tensor<375x1024xbf16>, index)
+  check.return
+}
+
+check.case public @bench_enc_attn_weights {
+  %tokens = check.literal value(375) : index
+  %q = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %k = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %rel = check.generate.fill value(0.01) : tensor<1025x128xbf16>
+  %weights = check.generate.fill value(0.0) : tensor<375x8x128xf32>
+  kernel.launch @granite_attn_weights[%tokens](%q, %k, %rel, %weights, %tokens) : [index](tensor<375x1024xbf16>, tensor<375x1024xbf16>, tensor<1025x128xbf16>, tensor<375x8x128xf32>, index)
+  check.return
+}
+
+check.case public @bench_enc_attn_values {
+  %tokens = check.literal value(375) : index
+  %weights = check.generate.fill value(0.01) : tensor<375x8x128xf32>
+  %v = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %output = check.generate.fill value(0.0) : tensor<375x1024xbf16>
+  kernel.launch @granite_attn_values[%tokens](%weights, %v, %output, %tokens) : [index](tensor<375x8x128xf32>, tensor<375x1024xbf16>, tensor<375x1024xbf16>, index)
+  check.return
+}
+
+check.case public @bench_enc_ff1 {
+  %tokens = check.literal value(375) : index
+  %input = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<4096x1024xbf16>
+  %bias = check.generate.fill value(0.0) : tensor<4096xbf16>
+  %output = check.generate.fill value(0.0) : tensor<375x4096xbf16>
+  kernel.launch @bench_linear_ff1[%tokens](%input, %weight, %bias, %weight, %output, %tokens) : [index](tensor<375x1024xbf16>, tensor<4096x1024xbf16>, tensor<4096xbf16>, tensor<4096x1024xbf16>, tensor<375x4096xbf16>, index)
+  check.return
+}
+
+check.case public @bench_enc_q {
+  %tokens = check.literal value(375) : index
+  %input = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<1024x1024xbf16>
+  %output = check.generate.fill value(0.0) : tensor<375x1024xbf16>
+  kernel.launch @bench_linear_q[%tokens](%input, %weight, %weight, %weight, %output, %tokens) : [index](tensor<375x1024xbf16>, tensor<1024x1024xbf16>, tensor<1024x1024xbf16>, tensor<1024x1024xbf16>, tensor<375x1024xbf16>, index)
+  check.return
+}
+
+check.case public @bench_ctc_head {
+  %tokens = check.literal value(375) : index
+  %input = check.generate.fill value(0.1) : tensor<375x1024xbf16>
+  %weight = check.generate.fill value(0.01) : tensor<16384x1024xbf16>
+  %bias = check.generate.fill value(0.0) : tensor<16384xbf16>
+  %output = check.generate.fill value(0.0) : tensor<375x16384xbf16>
+  kernel.launch @bench_linear_ctc[%tokens](%input, %weight, %bias, %weight, %output, %tokens) : [index](tensor<375x1024xbf16>, tensor<16384x1024xbf16>, tensor<16384xbf16>, tensor<16384x1024xbf16>, tensor<375x16384xbf16>, index)
+  check.return
+}
+
+check.case public @bench_glu {
+  %tokens = check.literal value(375) : index
+  %input = check.generate.fill value(0.1) : tensor<375x4096xbf16>
+  %output = check.generate.fill value(0.0) : tensor<375x2048xbf16>
+  kernel.launch @granite_glu[%tokens](%input, %output, %tokens) : [index](tensor<375x4096xbf16>, tensor<375x2048xbf16>, index)
+  check.return
+}
+
+check.case public @bench_softmax_vocab {
+  %tokens = check.literal value(375) : index
+  %logits = check.generate.fill value(0.1) : tensor<375x16384xbf16>
+  %probs = check.generate.fill value(0.0) : tensor<375x16384xbf16>
+  kernel.launch @granite_softmax_vocab[%tokens](%logits, %probs, %tokens) : [index](tensor<375x16384xbf16>, tensor<375x16384xbf16>, index)
+  check.return
+}
+
+check.case public @bench_ctc_argmax {
+  %tokens = check.literal value(375) : index
+  %logits = check.generate.fill value(0.1) : tensor<375x16384xbf16>
+  %out = check.generate.fill value(0) : tensor<1024xi32>
+  kernel.launch @granite_ctc_argmax[%tokens](%logits, %out, %tokens) : [index](tensor<375x16384xbf16>, tensor<1024xi32>, index)
+  check.return
+}
+
+check.benchmark<@bench_fbank_power> @fbank_power_30s
+check.benchmark<@bench_enc_layernorm> @enc_layernorm_375
+check.benchmark<@bench_enc_attn_weights> @enc_attn_weights_375
+check.benchmark<@bench_enc_attn_values> @enc_attn_values_375
+check.benchmark<@bench_enc_ff1> @enc_ff1_375
+check.benchmark<@bench_enc_q> @enc_q_375
+check.benchmark<@bench_ctc_head> @ctc_head_375
+check.benchmark<@bench_glu> @glu_375
+check.benchmark<@bench_softmax_vocab> @softmax_375
+check.benchmark<@bench_ctc_argmax> @ctc_argmax_375

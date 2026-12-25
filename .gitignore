@@ -20,3 +20,6 @@
 *.loombc
 __pycache__/
 *.pyc
+
+/.tmp/
+/.loom-*

@@ -1,0 +1,148 @@
+{
+  "$schema": "https://raw.githubusercontent.com/ROCm/hrx-system/main/loom/py/loom/model/model-card.v1.schema.json",
+  "schema_version": 1,
+  "model": {
+    "id": "ibm-granite/granite-speech-5.0-470m-turboctc",
+    "name": "Granite Speech 5.0 470M TurboCTC",
+    "description": "Granite Speech 5.0 470M TurboCTC multilingual speech recognition (7 languages): 80-bin log-mel + delta stacked front end, 16-layer conformer acoustic encoder with block relative-position attention, subsampling, and self-conditioned CTC, tied CTC head over 16,384 BPE tokens, greedy CTC collapse, and recognition service ABI 1.",
+    "origin": {
+      "kind": "hf",
+      "repository": "ibm-granite/granite-speech-5.0-470m-turboctc",
+      "revision": "b8e0718e5b6d70b2e079add8a07c7689c95b89f1"
+    },
+    "license": "Apache-2.0"
+  },
+  "origins": {
+    "checkpoint": {
+      "kind": "hf",
+      "repository": "ibm-granite/granite-speech-5.0-470m-turboctc",
+      "revision": "b8e0718e5b6d70b2e079add8a07c7689c95b89f1"
+    }
+  },
+  "programs": {
+    "source": {
+      "directory": "program/model",
+      "inputs": [
+        {
+          "path": "program/service/recognition/prepare.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/recognition/service.h"
+            },
+            {
+              "path": "program/model/weights.loom"
+            }
+          ]
+        },
+        {
+          "path": "program/service/recognition/control.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/service/recognition/service.h"
+            }
+          ]
+        }
+      ],
+      "libraries": [
+        {
+          "path": "program/model/commands.cxx",
+          "format": "cxx",
+          "data": [
+            {
+              "path": "program/model/granite.cxx"
+            },
+            {
+              "path": "program/model/model.h"
+            },
+            {
+              "path": "program/model/model_math.h"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "services": {
+    "transcription": {
+      "kind": "recognition",
+      "version": 1,
+      "interface": {
+        "input": {
+          "encoding": "f32",
+          "sample_rate": 16000,
+          "channels": 1
+        },
+        "output": "revisable-transcript"
+      },
+      "constraints": {
+        "input_samples": 480000,
+        "encoder_frames": 375,
+        "vocab_size": 16384,
+        "resident_requests": 1
+      }
+    }
+  },
+  "variants": {
+    "bf16": {
+      "description": "Original BF16 checkpoint with F32 BatchNorm statistics; tied encoder/CTC output head.",
+      "services": {
+        "transcription": {
+          "programs": [
+            "source"
+          ],
+          "parameters": {
+            "model": {
+              "files": [
+                {
+                  "path": "model.safetensors",
+                  "origin": "@checkpoint/model.safetensors"
+                }
+              ]
+            }
+          },
+          "tokenizers": {
+            "text": {
+              "path": "tokenizer.json",
+              "origin": "@checkpoint/tokenizer.json",
+              "format": "huggingface-json"
+            }
+          }
+        }
+      }
+    }
+  },
+  "presets": {
+    "default": {
+      "service": "transcription",
+      "variant": "bf16",
+      "programs": "source",
+      "execution": {
+        "pending_requests": 4
+      },
+      "memory": {
+        "weights_bytes": 946249728,
+        "workload": "Resident BF16 conformer encoder weights plus F32 BatchNorm statistics/affine parameters and tied input/output/CTC matrices, rounded from checkpoint tensor bytes (16 unused integer batch counters excluded). Request state, workspace, tokenizer, compiler, and driver overhead excluded."
+      },
+      "request": {
+        "response_format": "json"
+      }
+    },
+    "cpu": {
+      "service": "transcription",
+      "variant": "bf16",
+      "programs": "source",
+      "execution": {
+        "pending_requests": 4
+      },
+      "memory": {
+        "weights_bytes": 946249728,
+        "workload": "Same BF16/F32 parameters as default; CPU task-device execution with fixed pool backing."
+      },
+      "request": {
+        "response_format": "json"
+      }
+    }
+  }
+}

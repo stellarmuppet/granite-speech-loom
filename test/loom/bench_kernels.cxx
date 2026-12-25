@@ -1,0 +1,38 @@
+// Copyright 2026 stellarmuppet
+// SPDX-License-Identifier: Apache-2.0
+//
+// Production-shape direct kernel wrappers for isolated Loom benchmarks.
+
+#include "../../program/model/granite.cxx"
+
+static loom::kernel::configuration bench_config_linear(Index tokens) {
+  (void)tokens;
+  GRANITE_LAUNCH_1024();
+}
+
+[[loom::kernel(bench_config_linear), loom::symbol("bench_linear_ff1")]]
+void bench_linear_ff1(loom::type::buffer<const BFloat> input,
+                      loom::type::buffer<const BFloat> weight,
+                      loom::type::buffer<const BFloat> bias,
+                      loom::type::buffer<const BFloat> aux,
+                      loom::type::buffer<BFloat> output, Index tokens) {
+  linear_body<4096, 1024, true, 1>(input, weight, bias, aux, output, tokens);
+}
+
+[[loom::kernel(bench_config_linear), loom::symbol("bench_linear_q")]]
+void bench_linear_q(loom::type::buffer<const BFloat> input,
+                    loom::type::buffer<const BFloat> weight,
+                    loom::type::buffer<const BFloat> bias,
+                    loom::type::buffer<const BFloat> aux,
+                    loom::type::buffer<BFloat> output, Index tokens) {
+  linear_body<1024, 1024, false, 0>(input, weight, bias, aux, output, tokens);
+}
+
+[[loom::kernel(bench_config_linear), loom::symbol("bench_linear_ctc")]]
+void bench_linear_ctc(loom::type::buffer<const BFloat> input,
+                      loom::type::buffer<const BFloat> weight,
+                      loom::type::buffer<const BFloat> bias,
+                      loom::type::buffer<const BFloat> aux,
+                      loom::type::buffer<BFloat> output, Index tokens) {
+  linear_body<16384, 1024, true, 0>(input, weight, bias, aux, output, tokens);
+}

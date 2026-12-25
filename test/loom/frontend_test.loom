@@ -1,0 +1,68 @@
+// Granite log-mel + delta + frame-stacking front end matches the pinned
+// GraniteSpeech5FeatureExtractor (torchaudio MelSpectrogram defaults, HTK
+// mel filters, log floor 8 dB, /4+1, deltas, 2-frame stacking) on an even
+// 1 s clip and an odd 16160-sample (51 stacked-frame) clip.
+
+kernel.decl @granite_mel_tables() launch(%tables: buffer)
+kernel.decl @granite_fbank_power(%frames: index) launch(%pcm: buffer, %tables: buffer, %power: buffer, %sample_count: i32, %eff_samples: i32, %padded_frames: i32)
+kernel.decl @granite_fbank_mel(%frames: index) launch(%tables: buffer, %power: buffer, %mel_log: buffer, %frame_max: buffer, %padded_frames: i32)
+kernel.decl @granite_fbank_global() launch(%frame_max: buffer, %stats: buffer, %padded_frames: i32)
+kernel.decl @granite_fbank_normalize(%frames: index) launch(%mel_log: buffer, %stats: buffer, %norm_mel: buffer, %padded_frames: i32)
+kernel.decl @granite_fbank_features(%frames: index) launch(%norm_mel: buffer, %features: buffer, %padded_frames: i32, %t_frames: i32)
+kernel.decl @test_cast_bf16(%count: index) launch(%input: buffer, %output: buffer, %count: index)
+
+check.case public @fbank_1s {
+  %pcm = check.file.read.npy path("fixtures/fbank_pcm_1s.npy") : tensor<16000xf32>
+  %expected_f = check.file.read.npy path("fixtures/fbank_expected_1s.npy") : tensor<50x320xf32>
+  %tables = check.generate.fill value(0.0) : tensor<284128xf32>
+  %power = check.generate.fill value(0.0) : tensor<25700xf32>
+  %mel_log = check.generate.fill value(0.0) : tensor<8000xf32>
+  %frame_max = check.generate.fill value(0.0) : tensor<100xf32>
+  %stats = check.generate.fill value(0.0) : tensor<8xf32>
+  %norm_mel = check.generate.fill value(0.0) : tensor<8000xf32>
+  %features = check.generate.fill value(0.0) : tensor<50x320xbf16>
+  %expected = check.generate.fill value(0.0) : tensor<50x320xbf16>
+  %frames = check.literal value(100) : index
+  %samples = check.literal value(16000) : i32
+  %eff = check.literal value(16000) : i32
+  %padded = check.literal value(100) : i32
+  %t_i32 = check.literal value(50) : i32
+  %c16000 = check.literal value(16000) : index
+  kernel.launch @granite_mel_tables(%tables) : (tensor<284128xf32>)
+  kernel.launch @granite_fbank_power[%frames](%pcm, %tables, %power, %samples, %eff, %padded) : [index](tensor<16000xf32>, tensor<284128xf32>, tensor<25700xf32>, i32, i32, i32)
+  kernel.launch @granite_fbank_mel[%frames](%tables, %power, %mel_log, %frame_max, %padded) : [index](tensor<284128xf32>, tensor<25700xf32>, tensor<8000xf32>, tensor<100xf32>, i32)
+  kernel.launch @granite_fbank_global(%frame_max, %stats, %padded) : (tensor<100xf32>, tensor<8xf32>, i32)
+  kernel.launch @granite_fbank_normalize[%frames](%mel_log, %stats, %norm_mel, %padded) : [index](tensor<8000xf32>, tensor<8xf32>, tensor<8000xf32>, i32)
+  kernel.launch @granite_fbank_features[%frames](%norm_mel, %features, %padded, %t_i32) : [index](tensor<8000xf32>, tensor<50x320xbf16>, i32, i32)
+  kernel.launch @test_cast_bf16[%c16000](%expected_f, %expected, %c16000) : [index](tensor<50x320xf32>, tensor<50x320xbf16>, index)
+  check.expect.approximate actual(%features) expected(%expected) atol(0.02) rtol(0.02) nan(different) : tensor<50x320xbf16>, tensor<50x320xbf16>
+  check.return
+}
+
+check.case public @fbank_odd_length {
+  %pcm = check.file.read.npy path("fixtures/fbank_pcm_odd.npy") : tensor<16160xf32>
+  %expected_f = check.file.read.npy path("fixtures/fbank_expected_odd.npy") : tensor<51x320xf32>
+  %tables = check.generate.fill value(0.0) : tensor<284128xf32>
+  %power = check.generate.fill value(0.0) : tensor<26214xf32>
+  %mel_log = check.generate.fill value(0.0) : tensor<8160xf32>
+  %frame_max = check.generate.fill value(0.0) : tensor<102xf32>
+  %stats = check.generate.fill value(0.0) : tensor<8xf32>
+  %norm_mel = check.generate.fill value(0.0) : tensor<8160xf32>
+  %features = check.generate.fill value(0.0) : tensor<51x320xbf16>
+  %expected = check.generate.fill value(0.0) : tensor<51x320xbf16>
+  %frames = check.literal value(102) : index
+  %samples = check.literal value(16160) : i32
+  %eff = check.literal value(16160) : i32
+  %padded = check.literal value(102) : i32
+  %t_i32 = check.literal value(51) : i32
+  %c16320 = check.literal value(16320) : index
+  kernel.launch @granite_mel_tables(%tables) : (tensor<284128xf32>)
+  kernel.launch @granite_fbank_power[%frames](%pcm, %tables, %power, %samples, %eff, %padded) : [index](tensor<16160xf32>, tensor<284128xf32>, tensor<26214xf32>, i32, i32, i32)
+  kernel.launch @granite_fbank_mel[%frames](%tables, %power, %mel_log, %frame_max, %padded) : [index](tensor<284128xf32>, tensor<26214xf32>, tensor<8160xf32>, tensor<102xf32>, i32)
+  kernel.launch @granite_fbank_global(%frame_max, %stats, %padded) : (tensor<102xf32>, tensor<8xf32>, i32)
+  kernel.launch @granite_fbank_normalize[%frames](%mel_log, %stats, %norm_mel, %padded) : [index](tensor<8160xf32>, tensor<8xf32>, tensor<8160xf32>, i32)
+  kernel.launch @granite_fbank_features[%frames](%norm_mel, %features, %padded, %t_i32) : [index](tensor<8160xf32>, tensor<51x320xbf16>, i32, i32)
+  kernel.launch @test_cast_bf16[%c16320](%expected_f, %expected, %c16320) : [index](tensor<51x320xf32>, tensor<51x320xbf16>, index)
+  check.expect.approximate actual(%features) expected(%expected) atol(0.02) rtol(0.02) nan(different) : tensor<51x320xbf16>, tensor<51x320xbf16>
+  check.return
+}

@@ -1,0 +1,29 @@
+{
+  "description": "Local benchmark fixtures in workspace scratch/audio (not committed to the package). References are the ground-truth English transcripts used by the wave-1 Qwen3-ASR benchmark for med_8s/long_20s/asr_en; the 1 s clip reference is the float reference transcript from the Granite Speech 5.0 HF pipeline. Short_1s = 1 s quip, med_8s = 8 s typical, asr_en = 15 s, long_20s = 20 s long.",
+  "cases": [
+    {
+      "name": "short_1s",
+      "wav": "scratch/audio/bench_en_1s.wav",
+      "language": "",
+      "reference": "Mm-hmm."
+    },
+    {
+      "name": "med_8s",
+      "wav": "scratch/audio/bench_med_8s.wav",
+      "language": "",
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music."
+    },
+    {
+      "name": "asr_en",
+      "wav": "scratch/audio/asr_en.wav",
+      "language": "",
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music didn't do overly well. But he did very well when he started writing for other people."
+    },
+    {
+      "name": "long_20s",
+      "wav": "scratch/audio/bench_long_20s.wav",
+      "language": "",
+      "reference": "Hmm. Oh yeah, yeah. He wasn't even that big when I started listening to him, but and his solo music didn't do overly well. But he did very well when he started writing for other people."
+    }
+  ]
+}

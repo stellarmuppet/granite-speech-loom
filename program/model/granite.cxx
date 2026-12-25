@@ -1,0 +1,1588 @@
+// Copyright 2026 stellarmuppet
+// SPDX-License-Identifier: Apache-2.0
+//
+// Granite Speech 5.0 470M TurboCTC acoustic front end and conformer encoder
+// kernels. Portable Loom C++: AMDGPU and x86-64 targets share the same numeric
+// contract; the BF16 linear template family carries a gfx11 WMMA fast path
+// with a portable vector/scalar fallback. Layout patterns and the portable
+// linear template family are adapted from the Qwen3-ASR-1.7B Loom package
+// (Apache-2.0) with Granite-specific geometry, epilogues, convolution module,
+// relative-position block attention, and self-conditioned CTC head.
+
+#include "model_math.h"
+
+// --- Log-mel front end ---------------------------------------------------
+
+static loom::kernel::configuration config_tables() {
+  GRANITE_LAUNCH_1024();
+}
+
+static loom::kernel::configuration config_cmd() {
+  GRANITE_LAUNCH_1024();
+}
+
+static loom::kernel::configuration config_cmd_global() {
+  unsigned wg = loom::target::subgroup::size();
+  return {{1u, 1u, 1u}, {wg, 1u, 1u}};
+}
+
+[[loom::kernel(config_tables), loom::symbol("granite_mel_tables")]]
+void granite_mel_tables(loom::type::buffer<float> tables) {
+  auto tv = loom::buffer::view<kTablesFloats>(tables, {});
+  Index i = grid_index();
+  Index stride = grid_stride();
+  constexpr float kTwoPi = 6.28318530717958647693f;
+  constexpr float kTwoPiOver400 = kTwoPi / 400.0f;
+  constexpr float kTwoPiOver512 = kTwoPi / 512.0f;
+  constexpr float kMelMax =
+      2840.023046708319f;  // 2595 * log10(1 + 8000/700)
+  constexpr float kMelLogStep = 0.0008873160281287268f;  // ln(10) / 2595
+  for (; i < Index{kTablesFloats}; i = i + stride) {
+    int idx = loom::index::cast<int>(i);
+    if (idx < kFilterOffsetFloats) {
+      int u = idx;
+      float angle = static_cast<float>(u) * kTwoPiOver400;
+      float w = 0.5f - 0.5f * loom::scalar::approximate::cosf(angle);
+      loom::view::store(w, tv, i);
+    } else if (idx < kCosOffsetFloats) {
+      int j = idx - static_cast<int>(kFilterOffsetFloats);
+      int m = j / static_cast<int>(kFftBins);
+      int k = j - m * static_cast<int>(kFftBins);
+      float m0 = kMelMax * static_cast<float>(m) / 81.0f;
+      float m1 = kMelMax * static_cast<float>(m + 1) / 81.0f;
+      float m2 = kMelMax * static_cast<float>(m + 2) / 81.0f;
+      float f0 = 700.0f * (loom::scalar::approximate::expf(
+                               m0 * kMelLogStep) -
+                           1.0f);
+      float f1 = 700.0f * (loom::scalar::approximate::expf(
+                               m1 * kMelLogStep) -
+                           1.0f);
+      float f2 = 700.0f * (loom::scalar::approximate::expf(
+                               m2 * kMelLogStep) -
+                           1.0f);
+      float freq = static_cast<float>(k) * 31.25f;
+      float down = (freq - f0) / (f1 - f0);
+      float up = (f2 - freq) / (f2 - f1);
+      float lower = down < up ? down : up;
+      float positive = lower > 0.0f ? lower : 0.0f;
+      loom::view::store(positive, tv, i);
+    } else if (idx < kSinOffsetFloats) {
+      int t = idx - static_cast<int>(kCosOffsetFloats);
+      int k = t / static_cast<int>(kFftSize);
+      int n = t - k * static_cast<int>(kFftSize);
+      int rem = (k * n) & static_cast<int>(kFftSize - 1);
+      float angle = static_cast<float>(rem) * kTwoPiOver512;
+      loom::view::store(loom::scalar::approximate::cosf(angle), tv, i);
+    } else {
+      int t = idx - static_cast<int>(kSinOffsetFloats);
+      int k = t / static_cast<int>(kFftSize);
+      int n = t - k * static_cast<int>(kFftSize);
+      int rem = (k * n) & static_cast<int>(kFftSize - 1);
+      float angle = static_cast<float>(rem) * kTwoPiOver512;
+      loom::view::store(loom::scalar::approximate::sinf(angle), tv, i);
+    }
+  }
+}
+
+static loom::kernel::configuration config_fbank(Index count) {
+  (void)count;
+  GRANITE_LAUNCH_1024();
+}
+
+[[loom::inline]] void fbank_power_body(
+    loom::type::buffer<const float> pcm_source, Offset pcm_offset,
+    loom::type::buffer<const float> tables, loom::type::buffer<float> power,
+    int sample_count, int eff_samples, int padded_frames) {
+  Index n_samples = loom::index::cast(sample_count);
+  Index eff = loom::index::cast(eff_samples);
+  Index frames = loom::index::cast(padded_frames);
+  loom::assume(loom::predicate::range(eff, kMinSamples, kMaxSamples));
+  loom::assume(loom::predicate::range(frames, 8, kMaxPaddedMel));
+  loom::assume(loom::predicate::range(n_samples, 0, kMaxSamples));
+  Index needed = (frames - Index{1}) * Index{kHopLength} + Index{1};
+  Index w = loom::index::max(eff, needed);
+  Index pcm_extent = loom::index::max(n_samples, Index{1});
+  auto pcm = loom::buffer::view<loom::type::dynamic>(
+      pcm_source, pcm_offset, loom::type::indices{pcm_extent});
+  auto tv = loom::buffer::view<kTablesFloats>(
+      loom::buffer::cast<const float>(tables), {});
+  auto pv = loom::buffer::view<loom::type::dynamic, kFftBins>(
+      power, loom::type::indices{frames});
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index total = frames * Index{kFftBins};
+  for (Index tt = task; tt < total; tt = tt + stride) {
+    loom::assume(loom::predicate::lt(tt, total));
+    Index f = tt / Index{kFftBins};
+    Index k = tt - f * Index{kFftBins};
+    loom::assume(loom::predicate::lt(f, frames));
+    loom::assume(loom::predicate::range(k, 0, kFftBins - 1));
+    float re = 0.0f;
+    float im = 0.0f;
+    for (Index u = lane; u < Index{kWinLength}; u = u + lanes) {
+      loom::assume(loom::predicate::range(u, 0, kWinLength - 1));
+      Index n = u + Index{kWindowOffset};
+      loom::assume(loom::predicate::range(n, 0, kFftSize - 1));
+      Index j = f * Index{kHopLength} + n - Index{kFftSize / 2};
+      Index mapped = j;
+      if (j < Index{0}) {
+        mapped = Index{0} - j;
+      } else if (j >= w) {
+        mapped = w * Index{2} - Index{2} - j;
+      }
+      float sample = 0.0f;
+      if (mapped >= Index{0} && mapped < n_samples) {
+        loom::assume(loom::predicate::range(mapped, 0, kMaxSamples - 1));
+        loom::assume(loom::predicate::lt(mapped, pcm_extent));
+        sample = loom::view::load(pcm, mapped);
+      }
+      float window = loom::view::load(tv, u);
+      Index c_index = Index{kCosOffsetFloats} + k * Index{kFftSize} + n;
+      Index s_index = Index{kSinOffsetFloats} + k * Index{kFftSize} + n;
+      float c = loom::view::load(tv, c_index);
+      float s = loom::view::load(tv, s_index);
+      float x = sample * window;
+      re = re + x * c;
+      im = im - x * s;
+    }
+    float re_sum = loom::kernel::workgroup::reduce::addf(re);
+    float im_sum = loom::kernel::workgroup::reduce::addf(im);
+    if (lane == Index{0}) {
+      float mag = re_sum * re_sum + im_sum * im_sum;
+      loom::view::store(mag, pv, f, k);
+    }
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_fbank_power")]]
+void granite_fbank_power(loom::type::buffer<const float> pcm,
+                         loom::type::buffer<const float> tables,
+                         loom::type::buffer<float> power, int sample_count,
+                         int eff_samples, int padded_frames) {
+  fbank_power_body(pcm, Offset{0}, tables, power, sample_count, eff_samples,
+                   padded_frames);
+}
+
+[[loom::inline]] void fbank_mel_body(
+    loom::type::buffer<const float> tables, loom::type::buffer<const float> power,
+    loom::type::buffer<float> mel_log, loom::type::buffer<float> frame_max,
+    int padded_frames) {
+  Index frames = loom::index::cast(padded_frames);
+  loom::assume(loom::predicate::range(frames, 8, kMaxPaddedMel));
+  auto tv = loom::buffer::view<kTablesFloats>(
+      loom::buffer::cast<const float>(tables), {});
+  auto pv = loom::buffer::view<loom::type::dynamic, kFftBins>(
+      loom::buffer::cast<const float>(power), loom::type::indices{frames});
+  auto mv = loom::buffer::view<loom::type::dynamic, kMelBins>(
+      mel_log, loom::type::indices{frames});
+  auto fmv = loom::buffer::view<loom::type::dynamic>(
+      frame_max, loom::type::indices{frames});
+  Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  for (Index frame = task; frame < frames; frame = frame + task_stride) {
+    loom::assume(loom::predicate::lt(frame, frames));
+    float local_max = -1.0e30f;
+    for (Index m = lane; m < Index{kMelBins}; m = m + lanes) {
+      loom::assume(loom::predicate::range(m, 0, kMelBins - 1));
+      float acc = 0.0f;
+      for (Index k = Index{0}; k < Index{kFftBins}; k = k + Index{1}) {
+        loom::assume(loom::predicate::range(k, 0, kFftBins - 1));
+        Index f_index = Index{kFilterOffsetFloats} + m * Index{kFftBins} + k;
+        float filter = loom::view::load(tv, f_index);
+        float mag = loom::view::load(pv, frame, k);
+        acc = acc + filter * mag;
+      }
+      float clamped = acc > 1.0e-10f ? acc : 1.0e-10f;
+      float logv = log10_approx(clamped);
+      loom::view::store(logv, mv, frame, m);
+      local_max = logv > local_max ? logv : local_max;
+    }
+    float peak = loom::kernel::workgroup::reduce::maxnumf(local_max);
+    if (lane == Index{0}) {
+      loom::view::store(peak, fmv, frame);
+    }
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_fbank_mel")]]
+void granite_fbank_mel(loom::type::buffer<const float> tables,
+                       loom::type::buffer<const float> power,
+                       loom::type::buffer<float> mel_log,
+                       loom::type::buffer<float> frame_max,
+                       int padded_frames) {
+  fbank_mel_body(tables, power, mel_log, frame_max, padded_frames);
+}
+
+static loom::kernel::configuration config_fbank_global() {
+  unsigned wg = loom::target::subgroup::size();
+  return {{1u, 1u, 1u}, {wg, 1u, 1u}};
+}
+
+[[loom::inline]] void fbank_global_body(
+    loom::type::buffer<const float> frame_max,
+    loom::type::buffer<float> stats_out, int padded_frames) {
+  Index frames = loom::index::cast(padded_frames);
+  loom::assume(loom::predicate::range(frames, 8, kMaxPaddedMel));
+  auto fmv = loom::buffer::view<loom::type::dynamic>(
+      loom::buffer::cast<const float>(frame_max), loom::type::indices{frames});
+  auto sv = loom::buffer::view<8>(stats_out, {});
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  float local_max = -1.0e30f;
+  for (Index f = lane; f < frames; f = f + lanes) {
+    loom::assume(loom::predicate::lt(f, frames));
+    float v = loom::view::load(fmv, f);
+    local_max = v > local_max ? v : local_max;
+  }
+  float peak = loom::kernel::workgroup::reduce::maxnumf(local_max);
+  if (lane == Index{0}) {
+    loom::view::store(peak, sv, Index{0});
+  }
+}
+
+[[loom::kernel(config_fbank_global), loom::symbol("granite_fbank_global")]]
+void granite_fbank_global(loom::type::buffer<const float> frame_max,
+                          loom::type::buffer<float> stats_out,
+                          int padded_frames) {
+  fbank_global_body(frame_max, stats_out, padded_frames);
+}
+
+[[loom::inline]] void fbank_normalize_body(
+    loom::type::buffer<const float> mel_log,
+    loom::type::buffer<const float> stats_in,
+    loom::type::buffer<float> norm_mel, int padded_frames) {
+  Index frames = loom::index::cast(padded_frames);
+  loom::assume(loom::predicate::range(frames, 8, kMaxPaddedMel));
+  auto sv = loom::buffer::view<8>(loom::buffer::cast<const float>(stats_in), {});
+  float max_log = loom::view::load(sv, Index{0});
+  float floor_log = max_log - kLogMelFloorDb;
+  Index total = frames * Index{kMelBins};
+  auto iv = loom::buffer::view<loom::type::dynamic>(
+      loom::buffer::cast<const float>(mel_log), loom::type::indices{total});
+  auto ov = loom::buffer::view<loom::type::dynamic>(
+      norm_mel, loom::type::indices{total});
+  Index i = grid_index();
+  Index stride = grid_stride();
+  for (; i < total; i = i + stride) {
+    loom::assume(loom::predicate::lt(i, total));
+    float v = loom::view::load(iv, i);
+    if (v < floor_log) {
+      v = floor_log;
+    }
+    loom::view::store(v * 0.25f + 1.0f, ov, i);
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_fbank_normalize")]]
+void granite_fbank_normalize(loom::type::buffer<const float> mel_log,
+                             loom::type::buffer<const float> stats_in,
+                             loom::type::buffer<float> norm_mel,
+                             int padded_frames) {
+  fbank_normalize_body(mel_log, stats_in, norm_mel, padded_frames);
+}
+
+[[loom::inline]] void fbank_features_body(
+    loom::type::buffer<const float> norm_mel,
+    loom::type::buffer<BFloat> features, int padded_frames, int t_frames) {
+  Index frames = loom::index::cast(padded_frames);
+  Index sequence = loom::index::cast(t_frames);
+  loom::assume(loom::predicate::range(frames, 8, kMaxPaddedMel));
+  loom::assume(loom::predicate::range(sequence, 4, kMaxStackedFrames));
+  auto nv = loom::buffer::view<loom::type::dynamic, kMelBins>(
+      loom::buffer::cast<const float>(norm_mel), loom::type::indices{frames});
+  auto fv = loom::buffer::view<loom::type::dynamic, kFeatureDim>(
+      features, loom::type::indices{sequence});
+  Index total = sequence * Index{kMelBins};
+  Index last_frame = frames - Index{1};
+  Index i = grid_index();
+  Index stride = grid_stride();
+  for (; i < total; i = i + stride) {
+    loom::assume(loom::predicate::lt(i, total));
+    Index f = i / Index{kMelBins};
+    Index m = i - f * Index{kMelBins};
+    loom::assume(loom::predicate::lt(f, sequence));
+    loom::assume(loom::predicate::range(m, 0, kMelBins - 1));
+    Index t0 = f * Index{2};
+    Index t1 = t0 + Index{1};
+    Index t0_prev = t0 - Index{1};
+    Index t1_next = t1 + Index{1};
+    loom::assume(loom::predicate::lt(t0, frames));
+    loom::assume(loom::predicate::lt(t1, frames));
+    float x0 = loom::view::load(nv, t0, m);
+    float x1 = loom::view::load(nv, t1, m);
+    float prev = x0;
+    if (t0 > Index{0}) {
+      loom::assume(loom::predicate::range(t0_prev, 0, last_frame));
+      loom::assume(loom::predicate::lt(t0_prev, frames));
+      prev = loom::view::load(nv, t0_prev, m);
+    }
+    float next = x1;
+    if (t1_next < frames) {
+      loom::assume(loom::predicate::range(t1_next, 0, last_frame));
+      loom::assume(loom::predicate::lt(t1_next, frames));
+      next = loom::view::load(nv, t1_next, m);
+    }
+    float d0 = 0.5f * (x1 - prev);
+    float d1 = 0.5f * (next - x0);
+    loom::view::store(static_cast<BFloat>(x0), fv, f, m);
+    loom::view::store(static_cast<BFloat>(d0), fv, f, m + Index{kMelBins});
+    loom::view::store(static_cast<BFloat>(x1), fv, f,
+                      m + Index{2 * kMelBins});
+    loom::view::store(static_cast<BFloat>(d1), fv, f,
+                      m + Index{3 * kMelBins});
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_fbank_features")]]
+void granite_fbank_features(loom::type::buffer<const float> norm_mel,
+                            loom::type::buffer<BFloat> features,
+                            int padded_frames, int t_frames) {
+  fbank_features_body(norm_mel, features, padded_frames, t_frames);
+}
+
+// --- Command wrappers: front end ----------------------------------------
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_fbank_power")]]
+void granite_cmd_fbank_power(loom::type::buffer<unsigned char> work,
+                             loom::type::buffer<const float> tables,
+                             loom::type::buffer<float> power) {
+  int sample_count = work_word(work, kWorkSamplesWord);
+  int eff_samples = work_word(work, kWorkEffSamples);
+  int padded_frames = work_word(work, kWorkPaddedMel);
+  fbank_power_body(loom::buffer::cast<const float>(work),
+                   Offset{static_cast<unsigned long long>(kWorkPcmOffset)},
+                   tables, power, sample_count, eff_samples, padded_frames);
+}
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_fbank_mel")]]
+void granite_cmd_fbank_mel(loom::type::buffer<unsigned char> work,
+                           loom::type::buffer<const float> tables,
+                           loom::type::buffer<const float> power,
+                           loom::type::buffer<float> mel_log,
+                           loom::type::buffer<float> frame_max) {
+  int padded_frames = work_word(work, kWorkPaddedMel);
+  fbank_mel_body(tables, power, mel_log, frame_max, padded_frames);
+}
+
+[[loom::kernel(config_cmd_global), loom::symbol("granite_cmd_fbank_global")]]
+void granite_cmd_fbank_global(loom::type::buffer<unsigned char> work,
+                              loom::type::buffer<const float> frame_max,
+                              loom::type::buffer<float> stats_out) {
+  int padded_frames = work_word(work, kWorkPaddedMel);
+  fbank_global_body(frame_max, stats_out, padded_frames);
+}
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_fbank_normalize")]]
+void granite_cmd_fbank_normalize(loom::type::buffer<unsigned char> work,
+                                 loom::type::buffer<const float> mel_log,
+                                 loom::type::buffer<const float> stats_in,
+                                 loom::type::buffer<float> norm_mel) {
+  int padded_frames = work_word(work, kWorkPaddedMel);
+  fbank_normalize_body(mel_log, stats_in, norm_mel, padded_frames);
+}
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_fbank_features")]]
+void granite_cmd_fbank_features(loom::type::buffer<unsigned char> work,
+                                loom::type::buffer<const float> norm_mel,
+                                loom::type::buffer<BFloat> features) {
+  int padded_frames = work_word(work, kWorkPaddedMel);
+  int t_frames = work_word(work, kWorkSeqT);
+  fbank_features_body(norm_mel, features, padded_frames, t_frames);
+}
+
+// --- Portable BF16 linear projection family ------------------------------
+
+// Epilogue codes:
+//   0 = bias -> BF16
+//   1 = bias -> BF16 -> SiLU -> BF16
+//   2 = bias -> BF16, then BF16(aux + v)
+//   3 = bias -> BF16, then BF16(aux + 0.5*v)
+template <bool HasBias, int Epilogue>
+[[loom::inline]] BFloat linear_epilogue(float acc, float bias, float aux) {
+  float v = acc;
+  if constexpr (HasBias) {
+    v = v + bias;
+  }
+  v = bf16_round(v);
+  if constexpr (Epilogue == 1) {
+    v = bf16_silu(v);
+  }
+  if constexpr (Epilogue == 2) {
+    v = bf16_round(aux + v);
+  }
+  if constexpr (Epilogue == 3) {
+    v = bf16_round(aux + 0.5f * v);
+  }
+  return static_cast<BFloat>(v);
+}
+
+template <loom::type::size_type RowsN, loom::type::size_type ColsN,
+          bool HasBias, int Epilogue>
+static loom::kernel::configuration config_linear(Index tokens) {
+  (void)tokens;
+  GRANITE_LAUNCH_1024();
+}
+
+LOOM_DEVICE LOOM_TEMPLATE_DECL("granite.linear")
+void granite_linear_tile(Index rows, Index cols, Index has_bias,
+                         Index epilogue, Index wmma_ok,
+                         loom::type::buffer<const BFloat> input,
+                         loom::type::buffer<const BFloat> weight,
+                         loom::type::buffer<const BFloat> bias,
+                         loom::type::buffer<const BFloat> aux,
+                         loom::type::buffer<BFloat> output, Index tokens);
+
+[[loom::inline]] BFloat linear_epilogue_dynamic(Index has_bias, Index epilogue,
+                                               float acc, float bias_value,
+                                               float aux_value) {
+  float v = acc;
+  if (has_bias != Index{0}) {
+    v = v + bias_value;
+  }
+  v = bf16_round(v);
+  if (epilogue == Index{1}) {
+    v = bf16_silu(v);
+  }
+  if (epilogue == Index{2}) {
+    v = bf16_round(aux_value + v);
+  }
+  if (epilogue == Index{3}) {
+    v = bf16_round(aux_value + 0.5f * v);
+  }
+  return static_cast<BFloat>(v);
+}
+
+[[loom::inline]] float linear_load_aux(Index epilogue, Index token, Index row,
+                                       loom::type::view<
+                                           loom::type::shape<loom::type::dynamic,
+                                                             loom::type::dynamic>,
+                                           const BFloat>
+                                           rv) {
+  if (epilogue == Index{2} || epilogue == Index{3}) {
+    return static_cast<float>(loom::view::load(rv, token, row));
+  }
+  return 0.0f;
+}
+
+// Portable vectorized fallback: one workgroup computes one (row, token) dot
+// product using 8-wide BF16 vector loads and F32 FMA accumulation. Fast on
+// x86 AVX2; also handles any col count divisible by 8.
+[[loom::inline]] void linear_vec_dynamic(
+    Index rows, Index cols, Index has_bias, Index epilogue,
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::assume(loom::predicate::range(rows, 1, 1048576));
+  loom::assume(loom::predicate::range(cols, 8, 1048576));
+  loom::assume(loom::predicate::multiple_of(cols, 8));
+  loom::assume(loom::predicate::range(tokens, 1, 65536));
+  auto iv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input, loom::type::indices{tokens, cols});
+  auto wv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight, loom::type::indices{rows, cols});
+  auto ov = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      output, loom::type::indices{tokens, rows});
+  auto bv = loom::buffer::view<loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(bias), loom::type::indices{rows});
+  auto rv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(aux), loom::type::indices{tokens, rows});
+  Index total = tokens * rows;
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  Index vec_step = lanes * Index{8};
+  Index col_vec_max = cols - Index{8};
+  Float8 zero = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index token = task / rows;
+    Index row = task - token * rows;
+    loom::assume(loom::predicate::lt(token, tokens));
+    loom::assume(loom::predicate::lt(row, rows));
+    Float8 sum = zero;
+    for (Index channel = lane * Index{8}; channel < cols;
+         channel = channel + vec_step) {
+      loom::assume(loom::predicate::range(channel, 0, col_vec_max));
+      BFloat8 xv = loom::vector::load<BFloat8>(
+          iv, loom::type::indices{token, channel});
+      BFloat8 wraw = loom::vector::load<BFloat8>(
+          wv, loom::type::indices{row, channel});
+      Float8 xf = loom::convert<Float8>(xv);
+      Float8 wf = loom::convert<Float8>(wraw);
+      sum = loom::vector::fmaf(wf, xf, sum);
+    }
+    float partial = loom::vector::reduce::addf(sum, 0.0f);
+    float acc = loom::kernel::workgroup::reduce::addf(partial);
+    if (lane == Index{0}) {
+      float b = 0.0f;
+      if (has_bias != Index{0}) {
+        b = static_cast<float>(loom::view::load(bv, row));
+      }
+      float a = linear_load_aux(epilogue, token, row, rv);
+      loom::view::store(
+          linear_epilogue_dynamic(has_bias, epilogue, acc, b, a), ov, token,
+          row);
+    }
+  }
+}
+
+[[loom::inline]] void linear_scalar_dynamic(
+    Index rows, Index cols, Index has_bias, Index epilogue,
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::assume(loom::predicate::range(rows, 1, 1048576));
+  loom::assume(loom::predicate::range(cols, 1, 1048576));
+  loom::assume(loom::predicate::range(tokens, 1, 65536));
+  auto iv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input, loom::type::indices{tokens, cols});
+  auto wv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight, loom::type::indices{rows, cols});
+  auto ov = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      output, loom::type::indices{tokens, rows});
+  auto bv = loom::buffer::view<loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(bias), loom::type::indices{rows});
+  auto rv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(aux), loom::type::indices{tokens, rows});
+  Index row_max = rows - Index{1};
+  Index col_max = cols - Index{1};
+  Index token_max = tokens - Index{1};
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  Index total = tokens * rows;
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index row = task % rows;
+    Index token = task / rows;
+    loom::assume(loom::predicate::range(row, 0, row_max));
+    loom::assume(loom::predicate::range(token, 0, token_max));
+    float acc = 0.0f;
+    for (Index k = lane; k < cols; k = k + lanes) {
+      loom::assume(loom::predicate::range(k, 0, col_max));
+      float w = static_cast<float>(loom::view::load(wv, row, k));
+      float x = static_cast<float>(loom::view::load(iv, token, k));
+      acc = acc + w * x;
+    }
+    float total_acc = loom::kernel::workgroup::reduce::addf(acc);
+    if (lane == Index{0}) {
+      float b = 0.0f;
+      if (has_bias != Index{0}) {
+        b = static_cast<float>(loom::view::load(bv, row));
+      }
+      float a = linear_load_aux(epilogue, token, row, rv);
+      loom::view::store(
+          linear_epilogue_dynamic(has_bias, epilogue, total_acc, b, a), ov,
+          token, row);
+    }
+  }
+}
+
+LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_linear_tile)
+[[loom::priority(1)]]
+void granite_linear_tile_fallback(
+    Index rows, Index cols, Index has_bias, Index epilogue, Index wmma_ok,
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  (void)wmma_ok;
+  if ((cols % Index{8}) == Index{0}) {
+    linear_vec_dynamic(rows, cols, has_bias, epilogue, input, weight, bias,
+                       aux, output, tokens);
+  } else {
+    linear_scalar_dynamic(rows, cols, has_bias, epilogue, input, weight, bias,
+                          aux, output, tokens);
+  }
+}
+
+[[loom::inline]] void wmma_publish_tile(
+    Index tokens, Index tok_base, Index row_base, Index origin_row,
+    Index has_bias, Index epilogue,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::view<loom::type::shape<16, 16>, float> scratch,
+    loom::type::view<loom::type::shape<loom::type::dynamic,
+                                       loom::type::dynamic>, BFloat> ov,
+    Index rows) {
+  auto bv = loom::buffer::view<loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(bias), loom::type::indices{rows});
+  auto rv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      loom::buffer::cast<const BFloat>(aux), loom::type::indices{tokens, rows});
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  for (Index idx = lane; idx < Index{256}; idx = idx + lanes) {
+    Index r = idx / Index{16};
+    Index c = idx % Index{16};
+    Index token = origin_row + r;
+    if (token < tokens && token >= tok_base) {
+      loom::assume(loom::predicate::lt(token, tokens));
+      loom::assume(loom::predicate::range(c, 0, 15));
+      Index row = row_base + c;
+      loom::assume(loom::predicate::lt(row, rows));
+      float value = loom::view::load(scratch, r, c);
+      float b = 0.0f;
+      if (has_bias != Index{0}) {
+        b = static_cast<float>(loom::view::load(bv, row));
+      }
+      float a = linear_load_aux(epilogue, token, row, rv);
+      loom::view::store(
+          linear_epilogue_dynamic(has_bias, epilogue, value, b, a), ov, token,
+          row);
+    }
+  }
+}
+
+template <int MTiles>
+[[loom::inline]] void wmma_linear_dynamic(
+    Index rows, Index cols, Index has_bias, Index epilogue,
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens) {
+  loom::assume(loom::predicate::range(rows, 16, 1048576));
+  loom::assume(loom::predicate::multiple_of(rows, 16));
+  loom::assume(loom::predicate::range(cols, 16, 1048576));
+  loom::assume(loom::predicate::multiple_of(cols, 16));
+  loom::assume(loom::predicate::range(tokens, 16, 65536));
+  auto iv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      input, loom::type::indices{tokens, cols});
+  auto layout = loom::encoding::layout::strided(1u, cols);
+  auto wv = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      weight, loom::type::indices{cols, rows}, layout);
+  auto ov = loom::buffer::view<loom::type::dynamic, loom::type::dynamic>(
+      output, loom::type::indices{tokens, rows});
+  auto* scratch_ptr =
+      loom::buffer::alloca<float, loom::memory_space::workgroup, 16>(
+          Index{256});
+  auto scratch = loom::buffer::view<16, 16>(scratch_ptr, {});
+  Index m_tiles = (tokens + Index{MTiles * 16 - 1}) / Index{MTiles * 16};
+  Index n_tiles = rows / Index{16};
+  Index total = m_tiles * n_tiles;
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index shape16 = Index{16};
+  Index row_last = rows - Index{16};
+  Index col_last = cols - Index{16};
+  auto tile_shape =
+      loom::vector::fragment::shape<Index, Index>{shape16, shape16};
+  Float8 zero = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index n_tile = task % n_tiles;
+    Index m_group = task / n_tiles;
+    Index row_base = n_tile * shape16;
+    Index tok_base = m_group * Index{MTiles * 16};
+    loom::assume(loom::predicate::range(row_base, 0, row_last));
+    loom::assume(loom::predicate::lt(m_group, m_tiles));
+    Index last_start = tokens - Index{16};
+    Index origin0 = loom::index::min(tok_base, last_start);
+    loom::assume(loom::predicate::range(origin0, 0, last_start));
+    if constexpr (MTiles == 1) {
+      auto acc0 = loom::vector::fragment::attach<
+          loom::vector::fragment::role::init>(zero, tile_shape);
+      for (Index k = Index{0}; k < cols; k = k + shape16) {
+        loom::assume(loom::predicate::range(k, 0, col_last));
+        auto rhs = loom::vector::fragment::load<
+            loom::vector::fragment::role::rhs, BFloat16>(
+            wv, loom::type::indices{k, row_base}, tile_shape);
+        auto lhs = loom::vector::fragment::load<
+            loom::vector::fragment::role::lhs, BFloat16>(
+            iv, loom::type::indices{origin0, k}, tile_shape);
+        acc0 = loom::vector::mma(lhs, rhs, acc0);
+      }
+      loom::vector::fragment::store<loom::vector::fragment::role::result>(
+          acc0, scratch, loom::type::indices{Index{0}, Index{0}}, tile_shape);
+      loom::kernel::workgroup::barrier();
+      wmma_publish_tile(tokens, tok_base, row_base, origin0, has_bias,
+                        epilogue, bias, aux, scratch, ov, rows);
+      loom::kernel::workgroup::barrier();
+    } else {
+      Index origin1 = loom::index::min(tok_base + Index{16}, last_start);
+      Index origin2 = loom::index::min(tok_base + Index{32}, last_start);
+      Index origin3 = loom::index::min(tok_base + Index{48}, last_start);
+      loom::assume(loom::predicate::range(origin1, 0, last_start));
+      loom::assume(loom::predicate::range(origin2, 0, last_start));
+      loom::assume(loom::predicate::range(origin3, 0, last_start));
+      auto acc0 = loom::vector::fragment::attach<
+          loom::vector::fragment::role::init>(zero, tile_shape);
+      auto acc1 = loom::vector::fragment::attach<
+          loom::vector::fragment::role::init>(zero, tile_shape);
+      auto acc2 = loom::vector::fragment::attach<
+          loom::vector::fragment::role::init>(zero, tile_shape);
+      auto acc3 = loom::vector::fragment::attach<
+          loom::vector::fragment::role::init>(zero, tile_shape);
+      for (Index k = Index{0}; k < cols; k = k + shape16) {
+        loom::assume(loom::predicate::range(k, 0, col_last));
+        auto rhs = loom::vector::fragment::load<
+            loom::vector::fragment::role::rhs, BFloat16>(
+            wv, loom::type::indices{k, row_base}, tile_shape);
+        auto lhs0 = loom::vector::fragment::load<
+            loom::vector::fragment::role::lhs, BFloat16>(
+            iv, loom::type::indices{origin0, k}, tile_shape);
+        acc0 = loom::vector::mma(lhs0, rhs, acc0);
+        auto lhs1 = loom::vector::fragment::load<
+            loom::vector::fragment::role::lhs, BFloat16>(
+            iv, loom::type::indices{origin1, k}, tile_shape);
+        acc1 = loom::vector::mma(lhs1, rhs, acc1);
+        auto lhs2 = loom::vector::fragment::load<
+            loom::vector::fragment::role::lhs, BFloat16>(
+            iv, loom::type::indices{origin2, k}, tile_shape);
+        acc2 = loom::vector::mma(lhs2, rhs, acc2);
+        auto lhs3 = loom::vector::fragment::load<
+            loom::vector::fragment::role::lhs, BFloat16>(
+            iv, loom::type::indices{origin3, k}, tile_shape);
+        acc3 = loom::vector::mma(lhs3, rhs, acc3);
+      }
+      loom::vector::fragment::store<loom::vector::fragment::role::result>(
+          acc0, scratch, loom::type::indices{Index{0}, Index{0}}, tile_shape);
+      loom::kernel::workgroup::barrier();
+      wmma_publish_tile(tokens, tok_base, row_base, origin0, has_bias,
+                        epilogue, bias, aux, scratch, ov, rows);
+      loom::kernel::workgroup::barrier();
+      Index want1 = tok_base + Index{16};
+      if (want1 < tokens) {
+        loom::vector::fragment::store<loom::vector::fragment::role::result>(
+            acc1, scratch, loom::type::indices{Index{0}, Index{0}}, tile_shape);
+        loom::kernel::workgroup::barrier();
+        wmma_publish_tile(tokens, want1, row_base, origin1, has_bias,
+                          epilogue, bias, aux, scratch, ov, rows);
+        loom::kernel::workgroup::barrier();
+      }
+      Index want2 = tok_base + Index{32};
+      if (want2 < tokens) {
+        loom::vector::fragment::store<loom::vector::fragment::role::result>(
+            acc2, scratch, loom::type::indices{Index{0}, Index{0}}, tile_shape);
+        loom::kernel::workgroup::barrier();
+        wmma_publish_tile(tokens, want2, row_base, origin2, has_bias,
+                          epilogue, bias, aux, scratch, ov, rows);
+        loom::kernel::workgroup::barrier();
+      }
+      Index want3 = tok_base + Index{48};
+      if (want3 < tokens) {
+        loom::vector::fragment::store<loom::vector::fragment::role::result>(
+            acc3, scratch, loom::type::indices{Index{0}, Index{0}}, tile_shape);
+        loom::kernel::workgroup::barrier();
+        wmma_publish_tile(tokens, want3, row_base, origin3, has_bias,
+                          epilogue, bias, aux, scratch, ov, rows);
+        loom::kernel::workgroup::barrier();
+      }
+    }
+  }
+}
+
+LOOM_DEVICE LOOM_TEMPLATE_DEF(granite_linear_tile)
+[[loom::target(granite_gfx11_target), loom::priority(20)]]
+void granite_linear_tile_wave32(
+    Index rows, Index cols, Index has_bias, Index epilogue, Index wmma_ok,
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const BFloat> bias,
+    loom::type::buffer<const BFloat> aux,
+    loom::type::buffer<BFloat> output, Index tokens)
+    [[loom::where(loom::target::subgroup::size() == 32u)]] {
+  if (wmma_ok == Index{0} || tokens < Index{16}) {
+    linear_scalar_dynamic(rows, cols, has_bias, epilogue, input, weight, bias,
+                          aux, output, tokens);
+  } else if (tokens <= Index{32}) {
+    wmma_linear_dynamic<1>(rows, cols, has_bias, epilogue, input, weight,
+                           bias, aux, output, tokens);
+  } else {
+    wmma_linear_dynamic<4>(rows, cols, has_bias, epilogue, input, weight,
+                           bias, aux, output, tokens);
+  }
+}
+
+template <loom::type::size_type RowsN, loom::type::size_type ColsN,
+          bool HasBias, int Epilogue>
+[[loom::inline]] void linear_body(loom::type::buffer<const BFloat> input,
+                                  loom::type::buffer<const BFloat> weight,
+                                  loom::type::buffer<const BFloat> bias,
+                                  loom::type::buffer<const BFloat> aux,
+                                  loom::type::buffer<BFloat> output,
+                                  Index tokens) {
+  constexpr Index kRows = Index{static_cast<long long>(RowsN)};
+  constexpr Index kCols = Index{static_cast<long long>(ColsN)};
+  constexpr long long kRowsLast = static_cast<long long>(RowsN) - 1;
+  constexpr bool kWmmaOk =
+      (static_cast<long long>(RowsN) >= 16) &&
+      (static_cast<long long>(ColsN) >= 16) &&
+      ((static_cast<long long>(RowsN) % 16) == 0) &&
+      ((static_cast<long long>(ColsN) % 16) == 0);
+  loom::assume(loom::predicate::range(tokens, 1, 65536));
+  Index num_tokens = tokens;
+  if ((ColsN % 8) == 0 && num_tokens == Index{1}) {
+    auto iv = loom::buffer::view<loom::type::dynamic, ColsN>(
+        input, loom::type::indices{num_tokens});
+    auto wv = loom::buffer::view<RowsN, ColsN>(weight, {});
+    auto wv_view = wv;
+    auto ov = loom::buffer::view<loom::type::dynamic, RowsN>(
+        output, loom::type::indices{num_tokens});
+    auto bv = loom::buffer::view<RowsN>(
+        loom::buffer::cast<const BFloat>(bias), {});
+    auto rv = loom::buffer::view<loom::type::dynamic, RowsN>(
+        loom::buffer::cast<const BFloat>(aux), loom::type::indices{Index{1}});
+    Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+    Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+    Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+    constexpr long long kColsVecMax = static_cast<long long>(ColsN) - 8;
+    Index vec_step = lanes * Index{8};
+    Float8 zero = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (Index row = static_cast<Index>(loom::kernel::workgroup::id.x);
+         row < kRows; row = row + task_stride) {
+      loom::assume(loom::predicate::range(row, 0, kRowsLast));
+      Float8 sum = zero;
+      for (Index channel = lane * Index{8}; channel < kCols;
+           channel = channel + vec_step) {
+        loom::assume(loom::predicate::range(channel, 0, kColsVecMax));
+        BFloat8 xv = loom::vector::load<BFloat8>(
+            iv, loom::type::indices{Index{0}, channel});
+        BFloat8 wraw = loom::vector::load<BFloat8>(
+            wv_view, loom::type::indices{row, channel});
+        Float8 xf = loom::convert<Float8>(xv);
+        Float8 wf = loom::convert<Float8>(wraw);
+        sum = loom::vector::fmaf(wf, xf, sum);
+      }
+      float partial = loom::vector::reduce::addf(sum, 0.0f);
+      float acc = loom::kernel::workgroup::reduce::addf(partial);
+      if (lane == Index{0}) {
+        float b = 0.0f;
+        if constexpr (HasBias) {
+          b = static_cast<float>(loom::view::load(bv, row));
+        }
+        float a = 0.0f;
+        if constexpr (Epilogue == 2 || Epilogue == 3) {
+          a = static_cast<float>(loom::view::load(rv, Index{0}, row));
+        }
+        loom::view::store(linear_epilogue<HasBias, Epilogue>(acc, b, a), ov,
+                          Index{0}, row);
+      }
+    }
+  } else {
+    loom::template_apply<granite_linear_tile>(
+        kRows, kCols, HasBias ? Index{1} : Index{0}, Index{Epilogue},
+        kWmmaOk ? Index{1} : Index{0}, input, weight, bias, aux, output,
+        num_tokens);
+  }
+}
+
+// --- Layer normalization -------------------------------------------------
+
+template <loom::type::size_type DimN>
+static loom::kernel::configuration config_layernorm(Index tokens) {
+  (void)tokens;
+  GRANITE_LAUNCH_1024();
+}
+
+template <loom::type::size_type RowsN, loom::type::size_type ColsN,
+          bool HasBias, int Epilogue>
+static loom::kernel::configuration config_cmd_linear() {
+  GRANITE_LAUNCH_1024();
+}
+
+template <loom::type::size_type DimN>
+static loom::kernel::configuration config_cmd_layernorm() {
+  GRANITE_LAUNCH_1024();
+}
+
+template <loom::type::size_type DimN>
+[[loom::inline]] void layernorm_body(loom::type::buffer<const BFloat> input,
+                                     loom::type::buffer<const BFloat> weight,
+                                     loom::type::buffer<const BFloat> bias,
+                                     loom::type::buffer<BFloat> output,
+                                     Index tokens) {
+  constexpr Index kDim = Index{static_cast<long long>(DimN)};
+  constexpr long long kDimMax = static_cast<long long>(DimN) - 1;
+  loom::assume(loom::predicate::range(tokens, 1, kMaxStackedFrames));
+  auto iv = loom::buffer::view<loom::type::dynamic, DimN>(
+      input, loom::type::indices{tokens});
+  auto ov = loom::buffer::view<loom::type::dynamic, DimN>(
+      output, loom::type::indices{tokens});
+  auto wv =
+      loom::buffer::view<DimN>(loom::buffer::cast<const BFloat>(weight), {});
+  auto bv =
+      loom::buffer::view<DimN>(loom::buffer::cast<const BFloat>(bias), {});
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  if constexpr ((static_cast<long long>(DimN) % 256) == 0) {
+    constexpr long long kDimVecMax = static_cast<long long>(DimN) - 8;
+    Index vec_step = lanes * Index{8};
+    for (Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
+         token < tokens; token = token + task_stride) {
+      loom::assume(loom::predicate::lt(token, tokens));
+      Float8 sum8 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (Index channel = lane * Index{8}; channel < kDim;
+           channel = channel + vec_step) {
+        loom::assume(loom::predicate::range(channel, 0, kDimVecMax));
+        BFloat8 xv = loom::vector::load<BFloat8>(
+            iv, loom::type::indices{token, channel});
+        Float8 xf = loom::convert<Float8>(xv);
+        sum8 = sum8 + xf;
+      }
+      float partial = loom::vector::reduce::addf(sum8, 0.0f);
+      float total = loom::kernel::workgroup::reduce::addf(partial);
+      float mean = total / static_cast<float>(DimN);
+      Float8 mean_vec = mean;
+      Float8 var8 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+      for (Index channel = lane * Index{8}; channel < kDim;
+           channel = channel + vec_step) {
+        loom::assume(loom::predicate::range(channel, 0, kDimVecMax));
+        BFloat8 xv = loom::vector::load<BFloat8>(
+            iv, loom::type::indices{token, channel});
+        Float8 diff = loom::convert<Float8>(xv) - mean_vec;
+        var8 = loom::vector::fmaf(diff, diff, var8);
+      }
+      float var_partial = loom::vector::reduce::addf(var8, 0.0f);
+      float var_sum = loom::kernel::workgroup::reduce::addf(var_partial);
+      float var = var_sum / static_cast<float>(DimN);
+      float inv =
+          loom::scalar::approximate::rsqrtf(var + kLayerNormEps);
+      Float8 inv_vec = inv;
+      for (Index channel = lane * Index{8}; channel < kDim;
+           channel = channel + vec_step) {
+        loom::assume(loom::predicate::range(channel, 0, kDimVecMax));
+        BFloat8 xv = loom::vector::load<BFloat8>(
+            iv, loom::type::indices{token, channel});
+        BFloat8 wraw =
+            loom::vector::load<BFloat8>(wv, loom::type::indices{channel});
+        BFloat8 braw =
+            loom::vector::load<BFloat8>(bv, loom::type::indices{channel});
+        Float8 centered = loom::convert<Float8>(xv) - mean_vec;
+        Float8 scaled = centered * inv_vec;
+        Float8 wf = loom::convert<Float8>(wraw);
+        Float8 bf = loom::convert<Float8>(braw);
+        Float8 y = loom::vector::fmaf(scaled, wf, bf);
+        BFloat8 packed = loom::convert<BFloat8>(y);
+        loom::vector::store(packed, ov, loom::type::indices{token, channel});
+      }
+    }
+  } else {
+    for (Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
+         token < tokens; token = token + task_stride) {
+      loom::assume(loom::predicate::lt(token, tokens));
+      float local_sum = 0.0f;
+      for (Index d = lane; d < kDim; d = d + lanes) {
+        loom::assume(loom::predicate::range(d, 0, kDimMax));
+        local_sum = local_sum + static_cast<float>(loom::view::load(iv, token, d));
+      }
+      float total = loom::kernel::workgroup::reduce::addf(local_sum);
+      float mean = total / static_cast<float>(DimN);
+      float local_var = 0.0f;
+      for (Index d = lane; d < kDim; d = d + lanes) {
+        loom::assume(loom::predicate::range(d, 0, kDimMax));
+        float x = static_cast<float>(loom::view::load(iv, token, d));
+        float diff = x - mean;
+        local_var = local_var + diff * diff;
+      }
+      float var_sum = loom::kernel::workgroup::reduce::addf(local_var);
+      float var = var_sum / static_cast<float>(DimN);
+      float inv = loom::scalar::approximate::rsqrtf(var + kLayerNormEps);
+      for (Index d = lane; d < kDim; d = d + lanes) {
+        loom::assume(loom::predicate::range(d, 0, kDimMax));
+        float x = static_cast<float>(loom::view::load(iv, token, d));
+        float w = static_cast<float>(loom::view::load(wv, d));
+        float b = static_cast<float>(loom::view::load(bv, d));
+        float y = (x - mean) * inv * w + b;
+        loom::view::store(static_cast<BFloat>(y), ov, token, d);
+      }
+    }
+  }
+}
+
+[[loom::kernel(config_layernorm<kHidden>),
+  loom::symbol("granite_layernorm")]]
+void granite_layernorm(loom::type::buffer<const BFloat> input,
+                       loom::type::buffer<const BFloat> weight,
+                       loom::type::buffer<const BFloat> bias,
+                       loom::type::buffer<BFloat> output, Index tokens) {
+  layernorm_body<kHidden>(input, weight, bias, output, tokens);
+}
+
+// --- Block relative-position attention ----------------------------------
+
+[[loom::inline]] void attn_weights_body(
+    loom::type::buffer<const BFloat> q, loom::type::buffer<const BFloat> k,
+    loom::type::buffer<const BFloat> rel, loom::type::buffer<float> weights,
+    Index tokens) {
+  loom::assume(loom::predicate::range(tokens, 1, kMaxStackedFrames));
+  auto qv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      q, loom::type::indices{tokens});
+  auto kv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      k, loom::type::indices{tokens});
+  auto rv = loom::buffer::view<kRelPosRows, kHeadDim>(rel, {});
+  auto wv = loom::buffer::view<loom::type::dynamic, kHeads, kContextSize>(
+      weights, loom::type::indices{tokens});
+  Index total = tokens * Index{kHeads};
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index token = task / Index{kHeads};
+    Index head = task - token * Index{kHeads};
+    loom::assume(loom::predicate::lt(token, tokens));
+    loom::assume(loom::predicate::range(head, 0, kHeads - 1));
+    Index block_start =
+        (token / Index{kContextSize}) * Index{kContextSize};
+    Index block_end = loom::index::min(
+        block_start + Index{kContextSize}, tokens);
+    Index len = block_end - block_start;
+    Index local = token - block_start;
+    loom::assume(loom::predicate::range(len, 1, kContextSize));
+    Index head_base = head * Index{kHeadDim};
+    for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      Index key = block_start + idx;
+      loom::assume(loom::predicate::lt(key, tokens));
+      Index rel_row = Index{kMaxPositionEmbeddings} + local - idx;
+      loom::assume(loom::predicate::range(rel_row, 0, kRelPosRows - 1));
+      float dot_k = 0.0f;
+      float dot_r = 0.0f;
+      for (Index d = lane; d < Index{kHeadDim}; d = d + lanes) {
+        loom::assume(loom::predicate::range(d, 0, kHeadDim - 1));
+        Index channel = head_base + d;
+        float qval = static_cast<float>(loom::view::load(qv, token, channel));
+        float kval = static_cast<float>(loom::view::load(kv, key, channel));
+        float rval = static_cast<float>(loom::view::load(rv, rel_row, d));
+        dot_k = dot_k + qval * kval;
+        dot_r = dot_r + qval * rval;
+      }
+      float sum_k = loom::kernel::workgroup::reduce::addf(dot_k);
+      float sum_r = loom::kernel::workgroup::reduce::addf(dot_r);
+      if (lane == Index{0}) {
+        loom::view::store((sum_k + sum_r) * kHeadScale, wv, token, head, idx);
+      }
+    }
+    float local_max = -1.0e30f;
+    for (Index idx = lane; idx < len; idx = idx + lanes) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      float s = loom::view::load(wv, token, head, idx);
+      local_max = s > local_max ? s : local_max;
+    }
+    float max_score = loom::kernel::workgroup::reduce::maxnumf(local_max);
+    float local_sum = 0.0f;
+    for (Index idx = lane; idx < len; idx = idx + lanes) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      float s = loom::view::load(wv, token, head, idx);
+      float e = loom::scalar::approximate::expf(s - max_score);
+      loom::view::store(e, wv, token, head, idx);
+      local_sum = local_sum + e;
+    }
+    float sum_exp = loom::kernel::workgroup::reduce::addf(local_sum);
+    float inv_sum = 1.0f / sum_exp;
+    for (Index idx = lane; idx < len; idx = idx + lanes) {
+      loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+      float e = loom::view::load(wv, token, head, idx);
+      loom::view::store(bf16_round(e * inv_sum), wv, token, head, idx);
+    }
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_attn_weights")]]
+void granite_attn_weights(loom::type::buffer<const BFloat> q,
+                          loom::type::buffer<const BFloat> k,
+                          loom::type::buffer<const BFloat> rel,
+                          loom::type::buffer<float> weights, Index tokens) {
+  attn_weights_body(q, k, rel, weights, tokens);
+}
+
+[[loom::inline]] void attn_values_body(
+    loom::type::buffer<const float> weights,
+    loom::type::buffer<const BFloat> v, loom::type::buffer<BFloat> output,
+    Index tokens) {
+  loom::assume(loom::predicate::range(tokens, 1, kMaxStackedFrames));
+  auto wv = loom::buffer::view<loom::type::dynamic, kHeads, kContextSize>(
+      loom::buffer::cast<const float>(weights), loom::type::indices{tokens});
+  auto vv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      v, loom::type::indices{tokens});
+  auto ov = loom::buffer::view<loom::type::dynamic, kHidden>(
+      output, loom::type::indices{tokens});
+  Index total = tokens * Index{kHeads};
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  for (Index task = static_cast<Index>(loom::kernel::workgroup::id.x);
+       task < total; task = task + task_stride) {
+    loom::assume(loom::predicate::lt(task, total));
+    Index token = task / Index{kHeads};
+    Index head = task - token * Index{kHeads};
+    loom::assume(loom::predicate::lt(token, tokens));
+    loom::assume(loom::predicate::range(head, 0, kHeads - 1));
+    Index block_start =
+        (token / Index{kContextSize}) * Index{kContextSize};
+    Index block_end = loom::index::min(
+        block_start + Index{kContextSize}, tokens);
+    Index len = block_end - block_start;
+    loom::assume(loom::predicate::range(len, 1, kContextSize));
+    Index head_base = head * Index{kHeadDim};
+    for (Index d = lane; d < Index{kHeadDim}; d = d + lanes) {
+      loom::assume(loom::predicate::range(d, 0, kHeadDim - 1));
+      Index channel = head_base + d;
+      float acc = 0.0f;
+      for (Index idx = Index{0}; idx < len; idx = idx + Index{1}) {
+        loom::assume(loom::predicate::range(idx, 0, kContextSize - 1));
+        Index key = block_start + idx;
+        loom::assume(loom::predicate::lt(key, tokens));
+        float p = loom::view::load(wv, token, head, idx);
+        float vval = static_cast<float>(loom::view::load(vv, key, channel));
+        acc = acc + p * vval;
+      }
+      loom::view::store(static_cast<BFloat>(bf16_round(acc)), ov, token,
+                        channel);
+    }
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_attn_values")]]
+void granite_attn_values(loom::type::buffer<const float> weights,
+                         loom::type::buffer<const BFloat> v,
+                         loom::type::buffer<BFloat> output, Index tokens) {
+  attn_values_body(weights, v, output, tokens);
+}
+
+// --- Convolution module kernels -----------------------------------------
+
+[[loom::inline]] void glu_body(loom::type::buffer<const BFloat> input,
+                               loom::type::buffer<BFloat> output, Index tokens) {
+  loom::assume(loom::predicate::range(tokens, 1, kMaxStackedFrames));
+  auto iv = loom::buffer::view<loom::type::dynamic, kFfn>(
+      input, loom::type::indices{tokens});
+  auto ov = loom::buffer::view<loom::type::dynamic, kConvInner>(
+      output, loom::type::indices{tokens});
+  Index total = tokens * Index{kConvInner};
+  Index i = grid_index();
+  Index stride = grid_stride();
+  for (; i < total; i = i + stride) {
+    loom::assume(loom::predicate::lt(i, total));
+    Index token = i / Index{kConvInner};
+    Index m = i - token * Index{kConvInner};
+    loom::assume(loom::predicate::lt(token, tokens));
+    loom::assume(loom::predicate::range(m, 0, kConvInner - 1));
+    float a = static_cast<float>(
+        loom::view::load(iv, token, m));
+    float b = static_cast<float>(
+        loom::view::load(iv, token, m + Index{kConvInner}));
+    loom::view::store(static_cast<BFloat>(bf16_glu(a, b)), ov, token, m);
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_glu")]]
+void granite_glu(loom::type::buffer<const BFloat> input,
+                 loom::type::buffer<BFloat> output, Index tokens) {
+  glu_body(input, output, tokens);
+}
+
+[[loom::inline]] void pool_body(loom::type::buffer<const BFloat> input,
+                                loom::type::buffer<BFloat> output,
+                                Index tokens_out) {
+  Index tokens_in = tokens_out * Index{2};
+  loom::assume(loom::predicate::range(tokens_out, 1, kMaxSeq0));
+  loom::assume(loom::predicate::range(tokens_in, 2, kMaxStackedFrames));
+  auto iv = loom::buffer::view<loom::type::dynamic, kHidden>(
+      input, loom::type::indices{tokens_in});
+  auto ov = loom::buffer::view<loom::type::dynamic, kHidden>(
+      output, loom::type::indices{tokens_out});
+  Index total = tokens_out * Index{kHidden};
+  Index i = grid_index();
+  Index stride = grid_stride();
+  for (; i < total; i = i + stride) {
+    loom::assume(loom::predicate::lt(i, total));
+    Index t = i / Index{kHidden};
+    Index c = i - t * Index{kHidden};
+    loom::assume(loom::predicate::lt(t, tokens_out));
+    loom::assume(loom::predicate::range(c, 0, kHidden - 1));
+    Index i0 = t * Index{2};
+    Index i1 = i0 + Index{1};
+    loom::assume(loom::predicate::lt(i0, tokens_in));
+    loom::assume(loom::predicate::lt(i1, tokens_in));
+    float a = static_cast<float>(loom::view::load(iv, i0, c));
+    float b = static_cast<float>(loom::view::load(iv, i1, c));
+    loom::view::store(static_cast<BFloat>(bf16_round((a + b) * 0.5f)), ov, t,
+                      c);
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_pool")]]
+void granite_pool(loom::type::buffer<const BFloat> input,
+                  loom::type::buffer<BFloat> output, Index tokens_out) {
+  pool_body(input, output, tokens_out);
+}
+
+[[loom::inline]] void dwconv_body(
+    loom::type::buffer<const BFloat> input,
+    loom::type::buffer<const BFloat> weight,
+    loom::type::buffer<const float> bn_weight,
+    loom::type::buffer<const float> bn_bias,
+    loom::type::buffer<const float> bn_mean,
+    loom::type::buffer<const float> bn_var,
+    loom::type::buffer<BFloat> output, Index tokens_in, Index tokens_out,
+    int stride_value) {
+  loom::assume(loom::predicate::range(tokens_in, 1, kMaxStackedFrames));
+  loom::assume(loom::predicate::range(tokens_out, 1, kMaxStackedFrames));
+  loom::assume(loom::predicate::range(tokens_out, 1, tokens_in));
+  auto iv = loom::buffer::view<loom::type::dynamic, kConvInner>(
+      input, loom::type::indices{tokens_in});
+  auto wv = loom::buffer::view<kConvInner, kConvKernel>(
+      loom::buffer::cast<const BFloat>(weight), {});
+  auto bnv = loom::buffer::view<kConvInner>(
+      loom::buffer::cast<const float>(bn_weight), {});
+  auto bnb = loom::buffer::view<kConvInner>(
+      loom::buffer::cast<const float>(bn_bias), {});
+  auto bnm = loom::buffer::view<kConvInner>(
+      loom::buffer::cast<const float>(bn_mean), {});
+  auto bnv2 = loom::buffer::view<kConvInner>(
+      loom::buffer::cast<const float>(bn_var), {});
+  auto ov = loom::buffer::view<loom::type::dynamic, kConvInner>(
+      output, loom::type::indices{tokens_out});
+  Index stride_i = loom::index::cast(stride_value);
+  loom::assume(loom::predicate::range(stride_i, 1, 2));
+  Index total = tokens_out * Index{kConvInner};
+  Index i = grid_index();
+  Index step = grid_stride();
+  for (; i < total; i = i + step) {
+    loom::assume(loom::predicate::lt(i, total));
+    Index t = i / Index{kConvInner};
+    Index c = i - t * Index{kConvInner};
+    loom::assume(loom::predicate::lt(t, tokens_out));
+    loom::assume(loom::predicate::range(c, 0, kConvInner - 1));
+    float acc = 0.0f;
+    for (Index k = Index{0}; k < Index{kConvKernel}; k = k + Index{1}) {
+      loom::assume(loom::predicate::range(k, 0, kConvKernel - 1));
+      Index pos = t * stride_i + k;
+      if (pos >= Index{3}) {
+        Index input_t = pos - Index{3};
+        if (input_t < tokens_in) {
+          loom::assume(loom::predicate::lt(input_t, tokens_in));
+          float xv = static_cast<float>(loom::view::load(iv, input_t, c));
+          float wv_val = static_cast<float>(loom::view::load(wv, c, k));
+          acc = acc + xv * wv_val;
+        }
+      }
+    }
+    float conv = bf16_round(acc);
+    float mean = loom::view::load(bnm, c);
+    float var = loom::view::load(bnv2, c);
+    float inv = loom::scalar::approximate::rsqrtf(var + kBatchNormEps);
+    float y = (conv - mean) * inv * loom::view::load(bnv, c) +
+              loom::view::load(bnb, c);
+    float normed = bf16_round(y);
+    float out = bf16_round(silu(normed));
+    loom::view::store(static_cast<BFloat>(out), ov, t, c);
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_dwconv")]]
+void granite_dwconv(loom::type::buffer<const BFloat> input,
+                    loom::type::buffer<const BFloat> weight,
+                    loom::type::buffer<const float> bn_weight,
+                    loom::type::buffer<const float> bn_bias,
+                    loom::type::buffer<const float> bn_mean,
+                    loom::type::buffer<const float> bn_var,
+                    loom::type::buffer<BFloat> output, Index tokens_in,
+                    Index tokens_out, int stride_value) {
+  dwconv_body(input, weight, bn_weight, bn_bias, bn_mean, bn_var, output,
+              tokens_in, tokens_out, stride_value);
+}
+
+// --- Vocabulary softmax and CTC argmax ----------------------------------
+
+[[loom::inline]] void softmax_vocab_body(
+    loom::type::buffer<const BFloat> logits, loom::type::buffer<BFloat> probs,
+    Index tokens) {
+  loom::assume(loom::predicate::range(tokens, 1, kMaxSeq1));
+  auto iv = loom::buffer::view<loom::type::dynamic, kVocabSize>(
+      logits, loom::type::indices{tokens});
+  auto ov = loom::buffer::view<loom::type::dynamic, kVocabSize>(
+      probs, loom::type::indices{tokens});
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  for (Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
+       token < tokens; token = token + task_stride) {
+    loom::assume(loom::predicate::lt(token, tokens));
+    float local_max = -1.0e30f;
+    for (Index v = lane; v < Index{kVocabSize}; v = v + lanes) {
+      loom::assume(loom::predicate::range(v, 0, kVocabSize - 1));
+      float x = static_cast<float>(loom::view::load(iv, token, v));
+      local_max = x > local_max ? x : local_max;
+    }
+    float maxv = loom::kernel::workgroup::reduce::maxnumf(local_max);
+    float local_sum = 0.0f;
+    for (Index v = lane; v < Index{kVocabSize}; v = v + lanes) {
+      loom::assume(loom::predicate::range(v, 0, kVocabSize - 1));
+      float x = static_cast<float>(loom::view::load(iv, token, v));
+      local_sum = local_sum +
+                  loom::scalar::approximate::expf(x - maxv);
+    }
+    float sum = loom::kernel::workgroup::reduce::addf(local_sum);
+    float inv = 1.0f / sum;
+    for (Index v = lane; v < Index{kVocabSize}; v = v + lanes) {
+      loom::assume(loom::predicate::range(v, 0, kVocabSize - 1));
+      float x = static_cast<float>(loom::view::load(iv, token, v));
+      float p =
+          loom::scalar::approximate::expf(x - maxv) * inv;
+      loom::view::store(static_cast<BFloat>(bf16_round(p)), ov, token, v);
+    }
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_softmax_vocab")]]
+void granite_softmax_vocab(loom::type::buffer<const BFloat> logits,
+                           loom::type::buffer<BFloat> probs, Index tokens) {
+  softmax_vocab_body(logits, probs, tokens);
+}
+
+[[loom::inline]] void ctc_argmax_body(
+    loom::type::buffer<const BFloat> logits,
+    loom::type::buffer<int> output_words, Index tokens) {
+  loom::assume(loom::predicate::range(tokens, 1, kMaxSeq1));
+  auto iv = loom::buffer::view<loom::type::dynamic, kVocabSize>(
+      logits, loom::type::indices{tokens});
+  auto ov = loom::buffer::view<kOutputWords>(output_words, {});
+  Index task_stride = static_cast<Index>(loom::kernel::workgroup::count.x);
+  Index lane = static_cast<Index>(loom::kernel::workitem::id.x);
+  Index lanes = static_cast<Index>(loom::kernel::workgroup::size.x);
+  for (Index token = static_cast<Index>(loom::kernel::workgroup::id.x);
+       token < tokens; token = token + task_stride) {
+    loom::assume(loom::predicate::lt(token, tokens));
+    float local_max = -1.0e30f;
+    for (Index v = lane; v < Index{kVocabSize}; v = v + lanes) {
+      loom::assume(loom::predicate::range(v, 0, kVocabSize - 1));
+      float x = static_cast<float>(loom::view::load(iv, token, v));
+      local_max = x > local_max ? x : local_max;
+    }
+    float maxv = loom::kernel::workgroup::reduce::maxnumf(local_max);
+    float local_best = 1.0e30f;
+    for (Index v = lane; v < Index{kVocabSize}; v = v + lanes) {
+      loom::assume(loom::predicate::range(v, 0, kVocabSize - 1));
+      float x = static_cast<float>(loom::view::load(iv, token, v));
+      float vf = static_cast<float>(loom::index::cast<int>(v));
+      if (x == maxv && vf < local_best) {
+        local_best = vf;
+      }
+    }
+    float best_neg =
+        loom::kernel::workgroup::reduce::maxnumf(-local_best);
+    if (lane == Index{0}) {
+      int index = static_cast<int>(-best_neg);
+      Index word = Index{1} + token;
+      loom::assume(loom::predicate::range(word, 1, kOutputWords - 1));
+      loom::view::store(index, ov, word);
+      if (token == Index{0}) {
+        loom::view::store(loom::index::cast<int>(tokens), ov, Index{0});
+      }
+    }
+  }
+}
+
+[[loom::kernel(config_fbank), loom::symbol("granite_ctc_argmax")]]
+void granite_ctc_argmax(loom::type::buffer<const BFloat> logits,
+                        loom::type::buffer<int> output_words, Index tokens) {
+  ctc_argmax_body(logits, output_words, tokens);
+}
+
+// --- Command wrappers: linear / attention / conv / head ------------------
+
+#define GRANITE_DEFINE_CMD_LINEAR(NAME, SYM, ROWS, COLS, HBIAS, EPI, WORD)  \
+  [[loom::kernel(config_cmd_linear<ROWS, COLS, HBIAS, EPI>),                \
+    loom::symbol(SYM)]]                                                     \
+  void NAME(loom::type::buffer<unsigned char> work,                         \
+            loom::type::buffer<const BFloat> input,                         \
+            loom::type::buffer<const BFloat> weight,                        \
+            loom::type::buffer<const BFloat> bias,                          \
+            loom::type::buffer<const BFloat> aux,                           \
+            loom::type::buffer<BFloat> output) {                            \
+    linear_body<ROWS, COLS, HBIAS, EPI>(                                    \
+        input, weight, bias, aux, output,                                   \
+        loom::index::cast(work_word(work, WORD)));                          \
+  }
+
+#define GRANITE_DEFINE_CMD_LN(NAME, SYM, WORD)                              \
+  [[loom::kernel(config_cmd_layernorm<kHidden>), loom::symbol(SYM)]]        \
+  void NAME(loom::type::buffer<unsigned char> work,                         \
+            loom::type::buffer<const BFloat> input,                         \
+            loom::type::buffer<const BFloat> weight,                        \
+            loom::type::buffer<const BFloat> bias,                          \
+            loom::type::buffer<BFloat> output) {                            \
+    layernorm_body<kHidden>(input, weight, bias, output,                    \
+                            loom::index::cast(work_word(work, WORD)));      \
+  }
+
+// input_linear: 1024 x 320, bias, plain, T
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_input_linear,
+                          "granite_cmd_input_linear", 1024, 320, true, 0,
+                          kWorkSeqT)
+// ff linear1: 4096 x 1024, bias, SiLU
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_ff_lin1_t0,
+                          "granite_cmd_ff_lin1_t0", 4096, 1024, true, 1,
+                          kWorkSeqT)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_ff_lin1_t1,
+                          "granite_cmd_ff_lin1_t1", 4096, 1024, true, 1,
+                          kWorkSeqT0)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_ff_lin1_t2,
+                          "granite_cmd_ff_lin1_t2", 4096, 1024, true, 1,
+                          kWorkSeqT1)
+// ff linear2: 1024 x 4096, bias, scaled residual
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_ff_lin2_t0,
+                          "granite_cmd_ff_lin2_t0", 1024, 4096, true, 3,
+                          kWorkSeqT)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_ff_lin2_t1,
+                          "granite_cmd_ff_lin2_t1", 1024, 4096, true, 3,
+                          kWorkSeqT0)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_ff_lin2_t2,
+                          "granite_cmd_ff_lin2_t2", 1024, 4096, true, 3,
+                          kWorkSeqT1)
+// q/k/v: 1024 x 1024, no bias, plain
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_qkv_t0, "granite_cmd_qkv_t0", 1024,
+                          1024, false, 0, kWorkSeqT)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_qkv_t1, "granite_cmd_qkv_t1", 1024,
+                          1024, false, 0, kWorkSeqT0)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_qkv_t2, "granite_cmd_qkv_t2", 1024,
+                          1024, false, 0, kWorkSeqT1)
+// o_proj: 1024 x 1024, bias, residual
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_oproj_t0, "granite_cmd_oproj_t0", 1024,
+                          1024, true, 2, kWorkSeqT)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_oproj_t1, "granite_cmd_oproj_t1", 1024,
+                          1024, true, 2, kWorkSeqT0)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_oproj_t2, "granite_cmd_oproj_t2", 1024,
+                          1024, true, 2, kWorkSeqT1)
+// conv pointwise_lin1: 4096 x 1024, bias, plain
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_conv_lin1_t0,
+                          "granite_cmd_conv_lin1_t0", 4096, 1024, true, 0,
+                          kWorkSeqT)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_conv_lin1_t1,
+                          "granite_cmd_conv_lin1_t1", 4096, 1024, true, 0,
+                          kWorkSeqT0)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_conv_lin1_t2,
+                          "granite_cmd_conv_lin1_t2", 4096, 1024, true, 0,
+                          kWorkSeqT1)
+// conv pointwise_lin2: 1024 x 2048, bias, residual
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_conv_lin2_t0,
+                          "granite_cmd_conv_lin2_t0", 1024, 2048, true, 2,
+                          kWorkSeqT0)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_conv_lin2_t1,
+                          "granite_cmd_conv_lin2_t1", 1024, 2048, true, 2,
+                          kWorkSeqT1)
+// self-conditioning and CTC heads (all at T1 length)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_mid_out,
+                          "granite_cmd_mid_out", 16384, 1024, true, 0,
+                          kWorkSeqT1)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_mid_in,
+                          "granite_cmd_mid_in", 1024, 16384, true, 2,
+                          kWorkSeqT1)
+GRANITE_DEFINE_CMD_LINEAR(granite_cmd_ctc_out,
+                          "granite_cmd_ctc_out", 16384, 1024, true, 0,
+                          kWorkSeqT1)
+
+GRANITE_DEFINE_CMD_LN(granite_cmd_ln_t0, "granite_cmd_ln_t0", kWorkSeqT)
+GRANITE_DEFINE_CMD_LN(granite_cmd_ln_t1, "granite_cmd_ln_t1", kWorkSeqT0)
+GRANITE_DEFINE_CMD_LN(granite_cmd_ln_t2, "granite_cmd_ln_t2", kWorkSeqT1)
+
+#define GRANITE_DEFINE_CMD_ATTN(NAME_W, SYM_W, NAME_V, SYM_V, WORD)         \
+  [[loom::kernel(config_cmd), loom::symbol(SYM_W)]]                         \
+  void NAME_W(loom::type::buffer<unsigned char> work,                       \
+              loom::type::buffer<const BFloat> q,                           \
+              loom::type::buffer<const BFloat> k,                           \
+              loom::type::buffer<const BFloat> rel,                         \
+              loom::type::buffer<float> weights) {                          \
+    attn_weights_body(q, k, rel, weights,                                   \
+                      loom::index::cast(work_word(work, WORD)));            \
+  }                                                                         \
+  [[loom::kernel(config_cmd), loom::symbol(SYM_V)]]                         \
+  void NAME_V(loom::type::buffer<unsigned char> work,                       \
+              loom::type::buffer<const float> weights,                      \
+              loom::type::buffer<const BFloat> v,                           \
+              loom::type::buffer<BFloat> output) {                          \
+    attn_values_body(weights, v, output,                                    \
+                     loom::index::cast(work_word(work, WORD)));             \
+  }
+
+GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_w_t0, "granite_cmd_attn_w_t0",
+                        granite_cmd_attn_v_t0, "granite_cmd_attn_v_t0",
+                        kWorkSeqT)
+GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_w_t1, "granite_cmd_attn_w_t1",
+                        granite_cmd_attn_v_t1, "granite_cmd_attn_v_t1",
+                        kWorkSeqT0)
+GRANITE_DEFINE_CMD_ATTN(granite_cmd_attn_w_t2, "granite_cmd_attn_w_t2",
+                        granite_cmd_attn_v_t2, "granite_cmd_attn_v_t2",
+                        kWorkSeqT1)
+
+#define GRANITE_DEFINE_CMD_GLU(NAME, SYM, WORD)                              \
+  [[loom::kernel(config_cmd), loom::symbol(SYM)]]                           \
+  void NAME(loom::type::buffer<unsigned char> work,                         \
+            loom::type::buffer<const BFloat> input,                         \
+            loom::type::buffer<BFloat> output) {                            \
+    glu_body(input, output, loom::index::cast(work_word(work, WORD)));      \
+  }
+
+GRANITE_DEFINE_CMD_GLU(granite_cmd_glu_t0, "granite_cmd_glu_t0", kWorkSeqT)
+GRANITE_DEFINE_CMD_GLU(granite_cmd_glu_t1, "granite_cmd_glu_t1", kWorkSeqT0)
+GRANITE_DEFINE_CMD_GLU(granite_cmd_glu_t2, "granite_cmd_glu_t2", kWorkSeqT1)
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_pool_t0")]]
+void granite_cmd_pool_t0(loom::type::buffer<unsigned char> work,
+                         loom::type::buffer<const BFloat> input,
+                         loom::type::buffer<BFloat> output) {
+  pool_body(input, output,
+            loom::index::cast(work_word(work, kWorkSeqT0)));
+}
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_pool_t1")]]
+void granite_cmd_pool_t1(loom::type::buffer<unsigned char> work,
+                         loom::type::buffer<const BFloat> input,
+                         loom::type::buffer<BFloat> output) {
+  pool_body(input, output,
+            loom::index::cast(work_word(work, kWorkSeqT1)));
+}
+
+#define GRANITE_DEFINE_CMD_DWCONV(NAME, SYM, INWORD, OUTWORD, STRIDE)        \
+  [[loom::kernel(config_cmd), loom::symbol(SYM)]]                           \
+  void NAME(loom::type::buffer<unsigned char> work,                         \
+            loom::type::buffer<const BFloat> input,                         \
+            loom::type::buffer<const BFloat> weight,                        \
+            loom::type::buffer<const float> bn_weight,                      \
+            loom::type::buffer<const float> bn_bias,                        \
+            loom::type::buffer<const float> bn_mean,                        \
+            loom::type::buffer<const float> bn_var,                         \
+            loom::type::buffer<BFloat> output) {                            \
+    dwconv_body(input, weight, bn_weight, bn_bias, bn_mean, bn_var, output, \
+                loom::index::cast(work_word(work, INWORD)),                 \
+                loom::index::cast(work_word(work, OUTWORD)), STRIDE);       \
+  }
+
+GRANITE_DEFINE_CMD_DWCONV(granite_cmd_dw_sub_t0, "granite_cmd_dw_sub_t0",
+                          kWorkSeqT, kWorkSeqT0, 2)
+GRANITE_DEFINE_CMD_DWCONV(granite_cmd_dw_sub_t1, "granite_cmd_dw_sub_t1",
+                          kWorkSeqT0, kWorkSeqT1, 2)
+GRANITE_DEFINE_CMD_DWCONV(granite_cmd_dw_norm, "granite_cmd_dw_norm",
+                          kWorkSeqT1, kWorkSeqT1, 1)
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_softmax")]]
+void granite_cmd_softmax(loom::type::buffer<unsigned char> work,
+                         loom::type::buffer<const BFloat> logits,
+                         loom::type::buffer<BFloat> probs) {
+  softmax_vocab_body(logits, probs,
+                     loom::index::cast(work_word(work, kWorkSeqT1)));
+}
+
+[[loom::kernel(config_cmd), loom::symbol("granite_cmd_ctc_argmax")]]
+void granite_cmd_ctc_argmax(loom::type::buffer<unsigned char> work,
+                            loom::type::buffer<const BFloat> logits,
+                            loom::type::buffer<int> output_words) {
+  ctc_argmax_body(logits, output_words,
+                  loom::index::cast(work_word(work, kWorkSeqT1)));
+}
