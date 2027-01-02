@@ -318,3 +318,46 @@ Priority order for implementation: **#2 small-M routing (done) → #1 GEMM reuse
 dispatch** (remaining low-priority beads). The memory-traffic model says the biggest wins come from reducing
 repeated weight/activation tile loads and improving resident-wave latency
 hiding, not from reducing arithmetic operation count.
+
+---
+
+## 6. Strix Halo (`gfx1151`) Optimization — Load-Time Packing, 4-Wave Split-K & LDS-Only Barriers (2026-12-30)
+
+Profiling the validated upstream baseline (`51f683a`) on AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 40 CUs, 32 MB MALL, LPDDR5X-8000 256-bit theoretical bus peak **256 GB/s**, canonical `loom-roofline` streaming read **228 GB/s** — **4.15 ms** floor for 946.25 MB resident weights and **4.27 ms** for 973.73 MB 1× across all 164 GEMM reads including the tied `encoder.out.weight` read twice — and local cold-DRAM streaming read **223.2 GB/s** — **4.24 ms** / **4.36 ms**) revealed a different bottleneck regime than the 96-CU / 96 MiB Infinity Cache W7900:
+
+### Root Causes Identified via HAL Profiling & ISA Inspection
+1. **93–95% of GPU busy time in BF16 linear GEMMs:** HAL per-dispatch profiles showed baseline GPU busy time was **19.01 ms** on 3.15 s audio (`T1=39`, **92.8%** GEMMs), **34.59 ms** on 8.0 s (`T1=100`, **93.3%** GEMMs), and **82.33 ms** on 20.0 s (`T1=250`, **94.8%** GEMMs).
+2. **16-way uncoalesced strided global fragment loads:** On cold DRAM (`--input-ring-count=16`), direct `vector.fragment.load` on row-major `[N, K]` weights issued 16 distinct strided global addresses per wave (`(lane % 16) * 2048 B` up to `32768 B`), wasting ~75% of every cache line and capping `ctc` / `mid_in` at 35–52 GB/s.
+3. **Unnecessary L0/L1 cache flushes from generic barriers:** `loom::kernel::workgroup::barrier()` lowers to `buffer_gl1_inv` + `buffer_gl0_inv` + two `s_barrier`s on `gfx11`. Replacing workgroup barriers guarding LDS-only scratch with explicit `loom::kernel::barrier<loom::memory_space::workgroup, loom::atomic::scope::workgroup, loom::atomic::ordering::acq_rel>()` (and `subgroup`-scoped fences for single-wave LDS aliasing) eliminated all `buffer_gl*_inv` instructions and improved LDS-tiled kernels by 20–50%.
+
+### Rejected Designs (Cold-DRAM Microbenchmarked)
+- **B-only LDS staging (loading A directly from global):** 2–5× slower than both-A-and-B LDS on `ff2`/`mid_in`/`ctc` because global `A` fragment loads suffer the same 16-way strided penalty.
+- **Manual software register prefetching (`BFloat8 pf_a[4], pf_b[4]`):** 35–70% slower across shapes due to VGPR bloat (88 → 112–168 VGPRs) and conditional join serializing `s_waitcnt`.
+- **8-wave `128×128` tiles:** 36.8 KiB LDS + 120 VGPRs dropped occupancy and left CUs under-subscribed on `N=1024`/`4096`.
+
+### Implemented Design
+- **Load-time `[N/16, K/16, 16, 16]` BF16 weight packing (`program/model/weights.loom` + `commands.cxx`):** Reorders all 163 2D conformer/CTC linear weight tensors once at model load (**6.2–6.3 ms** total GPU time on Strix Halo, identical byte length, zero extra resident VRAM — load-time staging uses up to 33.55 MB transiently for the largest `16384×1024` tensor — and zero checkpoint changes; cold `loom-import-cxx` + `loom-link` + `loom-compile` for all 9 commands / 65 distinct kernel definitions (51 command-launched: 44 serving + 7 `granite_pack_*`, plus 14 standalone/oracle) on `amdgpu:gfx11-generic` completes in **1.05 s** (`0.12 s` import + `0.93 s` link/compile)). Every `16×16` WMMA RHS tile becomes 512 contiguous bytes on `gfx11` while preserving contiguous 8-wide BF16 loads for the portable `x86:avx2` fallback (`linear_vec_packed_dynamic`).
+- **4-wave (`128`-thread) packed split-K WMMA (`wmma_packed_splitk<MTiles, 4>`):** Used for `M <= 64` across all shapes and for `N=1024` wide-K shapes (`ff2`, `conv2`, `mid_in`, `input_linear`). Zero LDS and zero barriers inside the K-loop; N-major tile order maximizes L2 weight reuse across M-tiles; 75% occupancy (80 VGPRs).
+- **4-wave hybrid packed LDS-A (`wmma_packed_ldsA<32|64>`):** Used for `M > 64` on `RowsN=4096` (`BN=32`, 87% occupancy) and `RowsN=16384` / `1024×1024` (`BN=64`, 75% occupancy). Stages only `A` (9 KiB LDS, bank-conflict-free stride 72, aliased epilogue scratch) and streams packed `B` directly from global/L2.
+- **Unpacked 4-wave coalesced LDS-tiled fallback (`wmma_lds_wg128<64, 16, true>`):** Retains full compatibility for unpacked `[N, K]` unit tests and external callers with 2.2–6.2× faster cold-DRAM execution.
+- **LDS-only barriers in `attn_fused_body`:** Replaces three generic `workgroup::barrier()` calls guarding LDS `probs` with workgroup-memory-only barriers.
+
+### Measured Results on Strix Halo (`gfx1151` Hardware, Compiled for `amdgpu:gfx11-generic`, `completion_spin_ns=2000000`)
+
+> Note: Latency, throughput, and dispatch-profile figures below are hardware-specific to AMD Ryzen AI Max+ 395 / Radeon 8060S (`gfx1151`, 40 CUs, 32 MB MALL, 256 GB/s LPDDR5X-8000 bus peak / 228 GB/s canonical `loom-roofline` streaming read / 223.2 GB/s local cold-DRAM read) compiled with `--target=amdgpu:gfx11-generic`. Other `gfx11` GPUs (e.g., W7900) have different CU/cache/bandwidth ratios and were not re-benchmarked in this pass.
+
+#### Interleaved ABBA Serving Latency (Single `loom-serve`, 8 ABBA cycles = 16 reqs/model/clip)
+
+| Audio Clip | Baseline p50 (min) | Optimized p50 (min) | Speedup | Transcript Parity |
+| --- | ---: | ---: | ---: | :---: |
+| `1.0s` (`T1=12`) | 16.57 ms (16.45 ms) | **8.08 ms** (7.75 ms) | **2.05×** | EXACT |
+| `2.0s` (`T1=25`) | 20.31 ms (20.08 ms) | **8.74 ms** (8.30 ms) | **2.32×** | EXACT |
+| `3.15s` speech (`T1=39`) | 20.30 ms (20.01 ms) | **8.85 ms** (8.03 ms) | **2.29×** | EXACT |
+| `5.0s` (`T1=62`) | 22.50 ms (22.25 ms) | **9.89 ms** (9.58 ms) | **2.28×** | EXACT |
+| `8.0s` (`T1=100`) | 36.26 ms (35.17 ms) | **12.96 ms** (12.59 ms) | **2.80×** | EXACT |
+| `20.0s` (`T1=250`) | 78.28 ms (76.43 ms) | **23.04 ms** (21.88 ms) | **3.40×** | EXACT |
+
+- **HAL GPU busy:** 3.15 s dropped **19.01 → 7.33 ms** (**2.59×**; **973.73 MB / ~6.20 ms GEMM-only = 157.1 GB/s** out of 7.33 ms total HAL busy, i.e., **68.9%** of 228 GB/s canonical Loom streaming read, **61.3%** of 256 GB/s theoretical bus peak, **70.4%** of 223.2 GB/s local cold-DRAM read; `mid_in` reached **205.8 GB/s** = 90.3% / 80.4% / 92.2%, `ff_lin2_t2` **196.5 GB/s** = 86.2% / 76.8% / 88.0%); 20.0 s dropped **82.33 → 18.55 ms** (**4.44×**).
+- **Isolated `bench_kernels` p50 (`dispatch_complete`):** `ctc_head_12` 645.5 → **61.3 µs** (10.53×), `ctc_head_375` 3443.8 → **374.6 µs** (9.19×), `enc_ff1_375` 980.1 → **124.5 µs** (7.87×), `enc_q_375` 311.5 → **49.3 µs** (6.32×), `mid_in_375` 4926.5 → **1603.6 µs** (3.07×), `enc_q_12` 19.7 → **8.4 µs** (2.35×), `enc_ff1_12` 45.8 → **21.2 µs** (2.16×).
+- **Runtime validation gates:** 22/22 unit cases (2 frontend + 20 encoder, covering packed split-K 12-token small-M, `wmma_packed_ldsA<32|64>`, multi-N-block / multi-K-step, boundary token counts `1, 16, 17, 32, 33, 48, 49, 64, 65`, in-place residual aliasing, defensive `wmma_ok == 0` / non-divisible-N fallback guards, and unpacked odd-row `rows=17` vector fallback) pass on Strix Halo (`gfx1151`, `amdgpu:gfx11-generic`) with `--sanitizer=access` and on `x86:avx2` CPU (`task`); 22/22 real speech clips produce bit-exact transcripts across `default`, `streaming` (8.29 ms vs 20.03 ms), and `cpu` (0.126 RTF) presets.
+- **Cross-target compile check (compile-only for non-`gfx11` GPUs):** All 65 production kernels (`program/model/granite.cxx`) and 32 unit-test kernels (`test/loom/test_kernels.cxx`) link and compile cleanly for `amdgpu:gfx11-generic`, `amdgpu:gfx12-generic`, `amdgpu:gfx942`, `amdgpu:gfx90a`, and `x86:avx2` (`program/model/weights.loom` also passes `loom-lint` and `loom-format --check`). Non-`gfx11` GPU targets lower to the portable `linear_vec_packed_dynamic` fallback and were compile-verified only (no `gfx9`/`gfx12` hardware runtime testing performed).

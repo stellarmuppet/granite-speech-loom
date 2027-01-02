@@ -1,0 +1,12 @@
+{"ts": "2026-12-26 21:15:11", "metric": "utterance_1s", "value": 60.35, "commit": "51f683a", "change": "start", "kept": true}
+{"ts": "2026-12-30 12:53:42", "metric": "utterance_1s", "value": 123.762, "commit": "48df51f", "change": "packed bf16 gemm + split-k + lds-only barriers", "kept": true}
+{"ts": "2026-12-26 21:15:11", "metric": "utterance_2s", "value": 49.237, "commit": "51f683a", "change": "start", "kept": true}
+{"ts": "2026-12-30 12:53:42", "metric": "utterance_2s", "value": 114.416, "commit": "48df51f", "change": "packed bf16 gemm + split-k + lds-only barriers", "kept": true}
+{"ts": "2026-12-26 21:15:11", "metric": "utterance_3s15", "value": 49.261, "commit": "51f683a", "change": "start", "kept": true}
+{"ts": "2026-12-30 12:53:42", "metric": "utterance_3s15", "value": 112.994, "commit": "48df51f", "change": "packed bf16 gemm + split-k + lds-only barriers", "kept": true}
+{"ts": "2026-12-26 21:15:11", "metric": "utterance_5s", "value": 44.444, "commit": "51f683a", "change": "start", "kept": true}
+{"ts": "2026-12-30 12:53:42", "metric": "utterance_5s", "value": 101.112, "commit": "48df51f", "change": "packed bf16 gemm + split-k + lds-only barriers", "kept": true}
+{"ts": "2026-12-26 21:15:11", "metric": "utterance_8s", "value": 27.579, "commit": "51f683a", "change": "start", "kept": true}
+{"ts": "2026-12-30 12:53:42", "metric": "utterance_8s", "value": 77.16, "commit": "48df51f", "change": "packed bf16 gemm + split-k + lds-only barriers", "kept": true}
+{"ts": "2026-12-26 21:15:11", "metric": "utterance_20s", "value": 12.775, "commit": "51f683a", "change": "start", "kept": true}
+{"ts": "2026-12-30 12:53:42", "metric": "utterance_20s", "value": 43.403, "commit": "48df51f", "change": "packed bf16 gemm + split-k + lds-only barriers", "kept": true}

@@ -1,0 +1,456 @@
+{
+  "model": "ibm-granite/granite-speech-5.0-470m-turboctc",
+  "device": "AMD Ryzen AI Max+ 395 \"Strix Halo\" (gfx1151)",
+  "arch": "gfx1151",
+  "bw": 228000000000.0,
+  "bw_peak": 256000000000.0,
+  "bw_local_cold_dram": 223200000000.0,
+  "flops": 43800000000000.0,
+  "flops_123w": 48400000000000.0,
+  "flops_spec": 59000000000000.0,
+  "power_mode": "85 W",
+  "mall_mb": 32,
+  "total_weight_bytes": 946249728,
+  "matched_linear_bytes": 940179456,
+  "gemm_1x_read_bytes": 973733888,
+  "non_linear_bytes": 6070272,
+  "weight_stream_floor_ms": {
+    "resident_228gbps": 4.1502,
+    "gemm_1x_228gbps": 4.2708,
+    "resident_223_2gbps": 4.2395,
+    "gemm_1x_223_2gbps": 4.3626,
+    "resident_256gbps_bus_peak": 3.6963,
+    "gemm_1x_256gbps_bus_peak": 3.8036
+  },
+  "measured_gemm_3s15_hal": {
+    "total_hal_busy_ms": 7.33,
+    "gemm_only_ms_approx": 6.2,
+    "sustained_gbps_gemm_only": 157.05,
+    "pct_of_228gbps": 68.9,
+    "pct_of_256gbps": 61.3,
+    "pct_of_223_2gbps": 70.4
+  },
+  "efficiency_assumed": 0.65,
+  "stretch_assumed": 0.85,
+  "campaign": {
+    "budget_h": 2.0,
+    "reserve_min": 10,
+    "goals": {}
+  },
+  "metrics": [
+    {
+      "metric": "utterance_1s",
+      "unit": "req_s",
+      "audio_seconds": 1.0,
+      "tokens_t1": 12,
+      "bytes": 973733888,
+      "non_linear_bytes": 6070272,
+      "flops": 13570670592,
+      "roof_ms": 4.27076,
+      "ceiling": 234.15,
+      "target": 152.198,
+      "stretch": 199.028,
+      "baseline": 60.35,
+      "baseline_ms": 16.57,
+      "baseline_eff": 0.2577,
+      "optimized": 123.762,
+      "optimized_ms": 8.08,
+      "optimized_eff": 0.5286,
+      "tokens_per_step": 1.0,
+      "bucket_source": "analytical_gemm_1x",
+      "roof": 234.15,
+      "buckets": {
+        "input_linear": {
+          "bytes": 655360,
+          "flops": 31457280,
+          "bw_ms": 0.00287,
+          "compute_ms": 0.00072,
+          "floor_ms": 0.00287,
+          "bound": "bw",
+          "basis": "1024x320 BF16 at T=48 tokens"
+        },
+        "layer0": {
+          "bytes": 54525952,
+          "flops": 2113929216,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.04826,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 0 (T=48 pre-subsample, T0=24 post-subsample)"
+        },
+        "layer1": {
+          "bytes": 54525952,
+          "flops": 1056964608,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.02413,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 1 (T0=24 pre-subsample, T1=12 post-subsample)"
+        },
+        "layers_2_15": {
+          "bytes": 763363328,
+          "flops": 9160359936,
+          "bw_ms": 3.34808,
+          "compute_ms": 0.20914,
+          "floor_ms": 3.34808,
+          "bound": "bw",
+          "basis": "14 conformer layers at T1=12 tokens"
+        },
+        "ctc_and_mid": {
+          "bytes": 100663296,
+          "flops": 1207959552,
+          "bw_ms": 0.44151,
+          "compute_ms": 0.02758,
+          "floor_ms": 0.44151,
+          "bound": "bw",
+          "basis": "mid_out + mid_in + tied ctc_out at T1=12 tokens"
+        }
+      }
+    },
+    {
+      "metric": "utterance_2s",
+      "unit": "req_s",
+      "audio_seconds": 2.0,
+      "tokens_t1": 25,
+      "bytes": 973733888,
+      "non_linear_bytes": 6070272,
+      "flops": 28272230400,
+      "roof_ms": 4.27076,
+      "ceiling": 234.15,
+      "target": 152.198,
+      "stretch": 199.028,
+      "baseline": 49.237,
+      "baseline_ms": 20.31,
+      "baseline_eff": 0.2103,
+      "optimized": 114.416,
+      "optimized_ms": 8.74,
+      "optimized_eff": 0.4886,
+      "tokens_per_step": 1.0,
+      "bucket_source": "analytical_gemm_1x",
+      "roof": 234.15,
+      "buckets": {
+        "input_linear": {
+          "bytes": 655360,
+          "flops": 65536000,
+          "bw_ms": 0.00287,
+          "compute_ms": 0.0015,
+          "floor_ms": 0.00287,
+          "bound": "bw",
+          "basis": "1024x320 BF16 at T=100 tokens"
+        },
+        "layer0": {
+          "bytes": 54525952,
+          "flops": 4404019200,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.10055,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 0 (T=100 pre-subsample, T0=50 post-subsample)"
+        },
+        "layer1": {
+          "bytes": 54525952,
+          "flops": 2202009600,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.05027,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 1 (T0=50 pre-subsample, T1=25 post-subsample)"
+        },
+        "layers_2_15": {
+          "bytes": 763363328,
+          "flops": 19084083200,
+          "bw_ms": 3.34808,
+          "compute_ms": 0.43571,
+          "floor_ms": 3.34808,
+          "bound": "bw",
+          "basis": "14 conformer layers at T1=25 tokens"
+        },
+        "ctc_and_mid": {
+          "bytes": 100663296,
+          "flops": 2516582400,
+          "bw_ms": 0.44151,
+          "compute_ms": 0.05746,
+          "floor_ms": 0.44151,
+          "bound": "bw",
+          "basis": "mid_out + mid_in + tied ctc_out at T1=25 tokens"
+        }
+      }
+    },
+    {
+      "metric": "utterance_3s15",
+      "unit": "req_s",
+      "audio_seconds": 3.15,
+      "tokens_t1": 39,
+      "bytes": 973733888,
+      "non_linear_bytes": 6070272,
+      "flops": 44104679424,
+      "roof_ms": 4.27076,
+      "ceiling": 234.15,
+      "target": 152.198,
+      "stretch": 199.028,
+      "baseline": 49.261,
+      "baseline_ms": 20.3,
+      "baseline_eff": 0.2104,
+      "optimized": 112.994,
+      "optimized_ms": 8.85,
+      "optimized_eff": 0.4826,
+      "tokens_per_step": 1.0,
+      "bucket_source": "analytical_gemm_1x",
+      "roof": 234.15,
+      "buckets": {
+        "input_linear": {
+          "bytes": 655360,
+          "flops": 102236160,
+          "bw_ms": 0.00287,
+          "compute_ms": 0.00233,
+          "floor_ms": 0.00287,
+          "bound": "bw",
+          "basis": "1024x320 BF16 at T=156 tokens"
+        },
+        "layer0": {
+          "bytes": 54525952,
+          "flops": 6870269952,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.15686,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 0 (T=156 pre-subsample, T0=78 post-subsample)"
+        },
+        "layer1": {
+          "bytes": 54525952,
+          "flops": 3435134976,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.07843,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 1 (T0=78 pre-subsample, T1=39 post-subsample)"
+        },
+        "layers_2_15": {
+          "bytes": 763363328,
+          "flops": 29771169792,
+          "bw_ms": 3.34808,
+          "compute_ms": 0.67971,
+          "floor_ms": 3.34808,
+          "bound": "bw",
+          "basis": "14 conformer layers at T1=39 tokens"
+        },
+        "ctc_and_mid": {
+          "bytes": 100663296,
+          "flops": 3925868544,
+          "bw_ms": 0.44151,
+          "compute_ms": 0.08963,
+          "floor_ms": 0.44151,
+          "bound": "bw",
+          "basis": "mid_out + mid_in + tied ctc_out at T1=39 tokens"
+        }
+      }
+    },
+    {
+      "metric": "utterance_5s",
+      "unit": "req_s",
+      "audio_seconds": 5.0,
+      "tokens_t1": 62,
+      "bytes": 973733888,
+      "non_linear_bytes": 6070272,
+      "flops": 70115131392,
+      "roof_ms": 4.28181,
+      "ceiling": 233.546,
+      "target": 151.805,
+      "stretch": 198.514,
+      "baseline": 44.444,
+      "baseline_ms": 22.5,
+      "baseline_eff": 0.1903,
+      "optimized": 101.112,
+      "optimized_ms": 9.89,
+      "optimized_eff": 0.4329,
+      "tokens_per_step": 1.0,
+      "bucket_source": "analytical_gemm_1x",
+      "roof": 233.546,
+      "buckets": {
+        "input_linear": {
+          "bytes": 655360,
+          "flops": 162529280,
+          "bw_ms": 0.00287,
+          "compute_ms": 0.00371,
+          "floor_ms": 0.00371,
+          "bound": "compute",
+          "basis": "1024x320 BF16 at T=248 tokens"
+        },
+        "layer0": {
+          "bytes": 54525952,
+          "flops": 10921967616,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.24936,
+          "floor_ms": 0.24936,
+          "bound": "compute",
+          "basis": "conformer layer 0 (T=248 pre-subsample, T0=124 post-subsample)"
+        },
+        "layer1": {
+          "bytes": 54525952,
+          "flops": 5460983808,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.12468,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 1 (T0=124 pre-subsample, T1=62 post-subsample)"
+        },
+        "layers_2_15": {
+          "bytes": 763363328,
+          "flops": 47328526336,
+          "bw_ms": 3.34808,
+          "compute_ms": 1.08056,
+          "floor_ms": 3.34808,
+          "bound": "bw",
+          "basis": "14 conformer layers at T1=62 tokens"
+        },
+        "ctc_and_mid": {
+          "bytes": 100663296,
+          "flops": 6241124352,
+          "bw_ms": 0.44151,
+          "compute_ms": 0.14249,
+          "floor_ms": 0.44151,
+          "bound": "bw",
+          "basis": "mid_out + mid_in + tied ctc_out at T1=62 tokens"
+        }
+      }
+    },
+    {
+      "metric": "utterance_8s",
+      "unit": "req_s",
+      "audio_seconds": 8.0,
+      "tokens_t1": 100,
+      "bytes": 973733888,
+      "non_linear_bytes": 6070272,
+      "flops": 113088921600,
+      "roof_ms": 4.43692,
+      "ceiling": 225.382,
+      "target": 146.498,
+      "stretch": 191.574,
+      "baseline": 27.579,
+      "baseline_ms": 36.26,
+      "baseline_eff": 0.1224,
+      "optimized": 77.16,
+      "optimized_ms": 12.96,
+      "optimized_eff": 0.3424,
+      "tokens_per_step": 1.0,
+      "bucket_source": "analytical_gemm_1x",
+      "roof": 225.382,
+      "buckets": {
+        "input_linear": {
+          "bytes": 655360,
+          "flops": 262144000,
+          "bw_ms": 0.00287,
+          "compute_ms": 0.00599,
+          "floor_ms": 0.00599,
+          "bound": "compute",
+          "basis": "1024x320 BF16 at T=400 tokens"
+        },
+        "layer0": {
+          "bytes": 54525952,
+          "flops": 17616076800,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.40219,
+          "floor_ms": 0.40219,
+          "bound": "compute",
+          "basis": "conformer layer 0 (T=400 pre-subsample, T0=200 post-subsample)"
+        },
+        "layer1": {
+          "bytes": 54525952,
+          "flops": 8808038400,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.2011,
+          "floor_ms": 0.23915,
+          "bound": "bw",
+          "basis": "conformer layer 1 (T0=200 pre-subsample, T1=100 post-subsample)"
+        },
+        "layers_2_15": {
+          "bytes": 763363328,
+          "flops": 76336332800,
+          "bw_ms": 3.34808,
+          "compute_ms": 1.74284,
+          "floor_ms": 3.34808,
+          "bound": "bw",
+          "basis": "14 conformer layers at T1=100 tokens"
+        },
+        "ctc_and_mid": {
+          "bytes": 100663296,
+          "flops": 10066329600,
+          "bw_ms": 0.44151,
+          "compute_ms": 0.22982,
+          "floor_ms": 0.44151,
+          "bound": "bw",
+          "basis": "mid_out + mid_in + tied ctc_out at T1=100 tokens"
+        }
+      }
+    },
+    {
+      "metric": "utterance_20s",
+      "unit": "req_s",
+      "audio_seconds": 20.0,
+      "tokens_t1": 250,
+      "bytes": 973733888,
+      "non_linear_bytes": 6070272,
+      "flops": 282722304000,
+      "roof_ms": 6.45484,
+      "ceiling": 154.923,
+      "target": 100.7,
+      "stretch": 131.684,
+      "baseline": 12.775,
+      "baseline_ms": 78.28,
+      "baseline_eff": 0.0825,
+      "optimized": 43.403,
+      "optimized_ms": 23.04,
+      "optimized_eff": 0.2802,
+      "tokens_per_step": 1.0,
+      "bucket_source": "analytical_gemm_1x",
+      "roof": 154.923,
+      "buckets": {
+        "input_linear": {
+          "bytes": 655360,
+          "flops": 655360000,
+          "bw_ms": 0.00287,
+          "compute_ms": 0.01496,
+          "floor_ms": 0.01496,
+          "bound": "compute",
+          "basis": "1024x320 BF16 at T=1000 tokens"
+        },
+        "layer0": {
+          "bytes": 54525952,
+          "flops": 44040192000,
+          "bw_ms": 0.23915,
+          "compute_ms": 1.00548,
+          "floor_ms": 1.00548,
+          "bound": "compute",
+          "basis": "conformer layer 0 (T=1000 pre-subsample, T0=500 post-subsample)"
+        },
+        "layer1": {
+          "bytes": 54525952,
+          "flops": 22020096000,
+          "bw_ms": 0.23915,
+          "compute_ms": 0.50274,
+          "floor_ms": 0.50274,
+          "bound": "compute",
+          "basis": "conformer layer 1 (T0=500 pre-subsample, T1=250 post-subsample)"
+        },
+        "layers_2_15": {
+          "bytes": 763363328,
+          "flops": 190840832000,
+          "bw_ms": 3.34808,
+          "compute_ms": 4.3571,
+          "floor_ms": 4.3571,
+          "bound": "compute",
+          "basis": "14 conformer layers at T1=250 tokens"
+        },
+        "ctc_and_mid": {
+          "bytes": 100663296,
+          "flops": 25165824000,
+          "bw_ms": 0.44151,
+          "compute_ms": 0.57456,
+          "floor_ms": 0.57456,
+          "bound": "compute",
+          "basis": "mid_out + mid_in + tied ctc_out at T1=250 tokens"
+        }
+      }
+    }
+  ]
+}

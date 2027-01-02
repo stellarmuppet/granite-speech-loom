@@ -1,6 +1,144 @@
-// Canonical checkpoint tensors load directly; no preparation transform.
+// Load-time BF16 weight packing policy for Granite Speech 5.0 470M TurboCTC.
+// Reorders all 2D conformer linear and tied CTC weights from canonical [N, K]
+// row-major BF16 into [N/16, K/16, 16, 16] tile-major BF16 with identical byte
+// length so each 16x16 WMMA RHS tile is 512 contiguous bytes on gfx11 while
+// preserving contiguous 8-wide BF16 loads for the portable x86 AVX2 fallback.
+// Biases, norms, relative-position embeddings, and depthwise conv weights pass
+// through untouched (returning 0).
+
+func.decl import("weights") @parameter(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64) -> (buffer, i64)
+
+func.decl import("weights") @input(%source: i32, %key: buffer, %key_offset: i64, %key_length: i64, %offset: i64, %length: i64, %alignment: i64) -> (i64)
+
+func.decl import("prepare") @stage(%root: buffer, %tag: i64) -> (i32)
+
+func.decl import("input") @require(%condition: i32, %diagnostic: buffer)
+
+func.def @ends_with(%key: buffer, %suffix: buffer) -> (i1) {
+  %key_len = buffer.length %key
+  %suf_len = buffer.length %suffix
+  %long_enough = index.cmp uge, %key_len, %suf_len : offset
+  %matched = scf.if %long_enough -> (i1) {
+    %origin = index.constant 0 : offset
+    %start = index.sub %key_len, %suf_len : offset
+    %cmp = buffer.compare %key[%start], %suffix[%origin], %suf_len
+    %c0 = scalar.constant 0 : i32
+    %eq = scalar.cmpi eq, %cmp, %c0 : i32
+    scf.yield %eq : i1
+  } else {
+    %false = scalar.constant false : i1
+    scf.yield %false : i1
+  }
+  func.return %matched : i1
+}
+
+func.def @stage_pack(%key: buffer, %root: buffer, %expected_bytes: i64) -> (i64) {
+  %source = scalar.constant 0 : i32
+  %c0 = scalar.constant 0 : i64
+  %align = scalar.constant 64 : i64
+  %key_extent = buffer.length %key
+  %key_len = index.cast %key_extent : offset to i64
+  %meta, %actual_bytes = func.call @parameter(%source, %key, %c0, %key_len) : (i32, buffer, i64, i64) -> (buffer, i64)
+  %ok = scalar.cmpi eq, %actual_bytes, %expected_bytes : i64
+  %cond = scalar.extui %ok : i1 to i32
+  %diag = buffer.constant utf8("Granite linear weight byte length does not match expected packed shape") : buffer
+  func.call @require(%cond, %diag) : (i32, buffer)
+  %in_off = func.call @input(%source, %key, %c0, %key_len, %c0, %expected_bytes, %align) : (i32, buffer, i64, i64, i64, i64, i64) -> (i64)
+  %st = func.call @stage(%root, %c0) : (buffer, i64) -> (i32)
+  func.return %expected_bytes : i64
+}
 
 func.def public @prepare_weight(%key: buffer) -> (i64) {
-  %bytes = scalar.constant 0 : i64
-  func.return %bytes : i64
+  %c0 = scalar.constant 0 : i64
+
+  // 1024 x 320 BF16 = 655360 bytes (input_linear.weight)
+  %s_in = buffer.constant utf8("input_linear.weight") : buffer
+  %m_in = func.call @ends_with(%key, %s_in) : (buffer, buffer) -> (i1)
+  %r0 = scf.if %m_in -> (i64) {
+    %root = buffer.constant utf8("granite_pack_1024x320") : buffer
+    %bytes = scalar.constant 655360 : i64
+    %out = func.call @stage_pack(%key, %root, %bytes) : (buffer, buffer, i64) -> (i64)
+    scf.yield %out : i64
+  } else {
+    // 4096 x 1024 BF16 = 8388608 bytes (linear1.weight, pointwise_lin1.weight)
+    %s_l1 = buffer.constant utf8("linear1.weight") : buffer
+    %s_p1 = buffer.constant utf8("pointwise_lin1.weight") : buffer
+    %m_l1 = func.call @ends_with(%key, %s_l1) : (buffer, buffer) -> (i1)
+    %m_p1 = func.call @ends_with(%key, %s_p1) : (buffer, buffer) -> (i1)
+    %m_4096 = scalar.ori %m_l1, %m_p1 : i1
+    %r1 = scf.if %m_4096 -> (i64) {
+      %root = buffer.constant utf8("granite_pack_4096x1024") : buffer
+      %bytes = scalar.constant 8388608 : i64
+      %out = func.call @stage_pack(%key, %root, %bytes) : (buffer, buffer, i64) -> (i64)
+      scf.yield %out : i64
+    } else {
+      // 1024 x 4096 BF16 = 8388608 bytes (linear2.weight)
+      %s_l2 = buffer.constant utf8("linear2.weight") : buffer
+      %m_l2 = func.call @ends_with(%key, %s_l2) : (buffer, buffer) -> (i1)
+      %r2 = scf.if %m_l2 -> (i64) {
+        %root = buffer.constant utf8("granite_pack_1024x4096") : buffer
+        %bytes = scalar.constant 8388608 : i64
+        %out = func.call @stage_pack(%key, %root, %bytes) : (buffer, buffer, i64) -> (i64)
+        scf.yield %out : i64
+      } else {
+        // 1024 x 1024 BF16 = 2097152 bytes (q_proj, k_proj, v_proj, o_proj)
+        %s_q = buffer.constant utf8("q_proj.weight") : buffer
+        %s_k = buffer.constant utf8("k_proj.weight") : buffer
+        %s_v = buffer.constant utf8("v_proj.weight") : buffer
+        %s_o = buffer.constant utf8("o_proj.weight") : buffer
+        %mq = func.call @ends_with(%key, %s_q) : (buffer, buffer) -> (i1)
+        %mk = func.call @ends_with(%key, %s_k) : (buffer, buffer) -> (i1)
+        %mv = func.call @ends_with(%key, %s_v) : (buffer, buffer) -> (i1)
+        %mo = func.call @ends_with(%key, %s_o) : (buffer, buffer) -> (i1)
+        %mqk = scalar.ori %mq, %mk : i1
+        %mvo = scalar.ori %mv, %mo : i1
+        %m_1024 = scalar.ori %mqk, %mvo : i1
+        %r3 = scf.if %m_1024 -> (i64) {
+          %root = buffer.constant utf8("granite_pack_1024x1024") : buffer
+          %bytes = scalar.constant 2097152 : i64
+          %out = func.call @stage_pack(%key, %root, %bytes) : (buffer, buffer, i64) -> (i64)
+          scf.yield %out : i64
+        } else {
+          // 1024 x 2048 BF16 = 4194304 bytes (pointwise_lin2.weight)
+          %s_p2 = buffer.constant utf8("pointwise_lin2.weight") : buffer
+          %m_p2 = func.call @ends_with(%key, %s_p2) : (buffer, buffer) -> (i1)
+          %r4 = scf.if %m_p2 -> (i64) {
+            %root = buffer.constant utf8("granite_pack_1024x2048") : buffer
+            %bytes = scalar.constant 4194304 : i64
+            %out = func.call @stage_pack(%key, %root, %bytes) : (buffer, buffer, i64) -> (i64)
+            scf.yield %out : i64
+          } else {
+            // 16384 x 1024 BF16 = 33554432 bytes (encoder.out.weight)
+            %s_out = buffer.constant utf8("encoder.out.weight") : buffer
+            %m_out = func.call @ends_with(%key, %s_out) : (buffer, buffer) -> (i1)
+            %r5 = scf.if %m_out -> (i64) {
+              %root = buffer.constant utf8("granite_pack_16384x1024") : buffer
+              %bytes = scalar.constant 33554432 : i64
+              %out = func.call @stage_pack(%key, %root, %bytes) : (buffer, buffer, i64) -> (i64)
+              scf.yield %out : i64
+            } else {
+              // 1024 x 16384 BF16 = 33554432 bytes (encoder.out_mid.weight)
+              %s_mid = buffer.constant utf8("encoder.out_mid.weight") : buffer
+              %m_mid = func.call @ends_with(%key, %s_mid) : (buffer, buffer) -> (i1)
+              %r6 = scf.if %m_mid -> (i64) {
+                %root = buffer.constant utf8("granite_pack_1024x16384") : buffer
+                %bytes = scalar.constant 33554432 : i64
+                %out = func.call @stage_pack(%key, %root, %bytes) : (buffer, buffer, i64) -> (i64)
+                scf.yield %out : i64
+              } else {
+                scf.yield %c0 : i64
+              }
+              scf.yield %r6 : i64
+            }
+            scf.yield %r5 : i64
+          }
+          scf.yield %r4 : i64
+        }
+        scf.yield %r3 : i64
+      }
+      scf.yield %r2 : i64
+    }
+    scf.yield %r1 : i64
+  }
+  func.return %r0 : i64
 }

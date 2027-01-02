@@ -15,6 +15,24 @@ kernel.decl @test_linear_one_plain(%tokens: index) launch(%input: buffer, %weigh
 kernel.decl @test_linear_one_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_linear_nt2_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_linear_nt2_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_pack_nk16x16(%count: index) launch(%src: buffer, %dst: buffer, %rows: index, %cols: index)
+kernel.decl @test_linear_packed_sk_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_sk_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds32_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds32_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_ref_128x128_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_ref_128x128_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds32_128x128_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds32_128x128_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds64_128x128_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds64_128x128_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_ref_48x128_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_unpacked_odd_rows_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_scalar_ref_17x64_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds32_nondiv_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_lds64_nondiv_scaled(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_ref_16x32_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
+kernel.decl @test_linear_packed_nowmma_plain(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %aux: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_layernorm_small(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
 kernel.decl @test_layernorm_wide(%tokens: index) launch(%input: buffer, %weight: buffer, %bias: buffer, %output: buffer, %tokens: index)
 kernel.decl @granite_attn_weights(%tokens: index) launch(%q: buffer, %k: buffer, %rel: buffer, %weights: buffer, %tokens: index)
@@ -258,6 +276,461 @@ check.case public @linear_nt2_numeric {
   kernel.launch @test_cast_bf16[%c2240](%ec_f, %exp_io, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
   kernel.launch @test_linear_nt2_scaled[%tokens](%x, %w, %b, %io, %io, %tokens) : [index](tensor<70x64xbf16>, tensor<32x64xbf16>, tensor<32xbf16>, tensor<70x32xbf16>, tensor<70x32xbf16>, index)
   check.expect.approximate actual(%io) expected(%exp_io) atol(0.02) rtol(0.02) nan(different) : tensor<70x32xbf16>, tensor<70x32xbf16>
+  check.return
+}
+
+check.case public @linear_packed_splitk_numeric {
+  // Packed [N/16, K/16, 16, 16] split-K path (70 tokens + 12 small-M + 1 token
+  // + in-place aux==output alias) against exact PyTorch reference fixtures.
+  %x_f = check.file.read.npy path("fixtures/linear_tile16_input.npy") : tensor<70x256xf32>
+  %w_f = check.file.read.npy path("fixtures/linear_tile16_weight.npy") : tensor<16x256xf32>
+  %b_f = check.file.read.npy path("fixtures/linear_tile16_bias.npy") : tensor<16xf32>
+  %a_f = check.file.read.npy path("fixtures/linear_tile16_aux.npy") : tensor<70x16xf32>
+  %ep_f = check.file.read.npy path("fixtures/linear_tile16_expected_plain.npy") : tensor<70x16xf32>
+  %ec_f = check.file.read.npy path("fixtures/linear_tile16_expected_scaled.npy") : tensor<70x16xf32>
+  %x = check.generate.fill value(0.0) : tensor<70x256xbf16>
+  %w = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %wp = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %b = check.generate.fill value(0.0) : tensor<16xbf16>
+  %a = check.generate.fill value(0.0) : tensor<70x16xbf16>
+  %out_p = check.generate.fill value(0.0) : tensor<70x16xbf16>
+  %exp_p = check.generate.fill value(0.0) : tensor<70x16xbf16>
+  %io = check.generate.fill value(0.0) : tensor<70x16xbf16>
+  %exp_io = check.generate.fill value(0.0) : tensor<70x16xbf16>
+  %tokens = check.literal value(70) : index
+  %rows = check.literal value(16) : index
+  %cols = check.literal value(256) : index
+  %c17920 = check.literal value(17920) : index
+  %c4096 = check.literal value(4096) : index
+  %c16 = check.literal value(16) : index
+  %c1120 = check.literal value(1120) : index
+  kernel.launch @test_cast_bf16[%c17920](%x_f, %x, %c17920) : [index](tensor<70x256xf32>, tensor<70x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4096](%w_f, %w, %c4096) : [index](tensor<16x256xf32>, tensor<16x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16](%b_f, %b, %c16) : [index](tensor<16xf32>, tensor<16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c1120](%a_f, %a, %c1120) : [index](tensor<70x16xf32>, tensor<70x16xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c4096](%w, %wp, %rows, %cols) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, index, index)
+  kernel.launch @test_linear_packed_sk_plain[%tokens](%x, %wp, %b, %a, %out_p, %tokens) : [index](tensor<70x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<70x16xbf16>, tensor<70x16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c1120](%ep_f, %exp_p, %c1120) : [index](tensor<70x16xf32>, tensor<70x16xbf16>, index)
+  check.expect.approximate actual(%out_p) expected(%exp_p) atol(0.02) rtol(0.02) nan(different) : tensor<70x16xbf16>, tensor<70x16xbf16>
+  kernel.launch @test_cast_bf16[%c1120](%a_f, %io, %c1120) : [index](tensor<70x16xf32>, tensor<70x16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c1120](%ec_f, %exp_io, %c1120) : [index](tensor<70x16xf32>, tensor<70x16xbf16>, index)
+  kernel.launch @test_linear_packed_sk_scaled[%tokens](%x, %wp, %b, %io, %io, %tokens) : [index](tensor<70x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<70x16xbf16>, tensor<70x16xbf16>, index)
+  check.expect.approximate actual(%io) expected(%exp_io) atol(0.02) rtol(0.02) nan(different) : tensor<70x16xbf16>, tensor<70x16xbf16>
+  // Verify 12-token small-M split-K path (wmma_packed_splitk<1, 4>, plain +
+  // in-place aux==output alias) with a 16-row padded input buffer.
+  %xs_f = check.file.read.npy path("fixtures/linear_smallm_input.npy") : tensor<16x256xf32>
+  %ws_f = check.file.read.npy path("fixtures/linear_smallm_weight.npy") : tensor<16x256xf32>
+  %bs_f = check.file.read.npy path("fixtures/linear_smallm_bias.npy") : tensor<16xf32>
+  %as_f = check.file.read.npy path("fixtures/linear_smallm_aux.npy") : tensor<12x16xf32>
+  %eps_f = check.file.read.npy path("fixtures/linear_smallm_expected_plain.npy") : tensor<12x16xf32>
+  %ecs_f = check.file.read.npy path("fixtures/linear_smallm_expected_scaled.npy") : tensor<12x16xf32>
+  %xs = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %ws = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %wsp = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %bs = check.generate.fill value(0.0) : tensor<16xbf16>
+  %as = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %outs_p = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %exps_p = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %ios = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %exps_io = check.generate.fill value(0.0) : tensor<12x16xbf16>
+  %t12 = check.literal value(12) : index
+  %c192 = check.literal value(192) : index
+  kernel.launch @test_cast_bf16[%c4096](%xs_f, %xs, %c4096) : [index](tensor<16x256xf32>, tensor<16x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4096](%ws_f, %ws, %c4096) : [index](tensor<16x256xf32>, tensor<16x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16](%bs_f, %bs, %c16) : [index](tensor<16xf32>, tensor<16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c192](%as_f, %as, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c4096](%ws, %wsp, %rows, %cols) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, index, index)
+  kernel.launch @test_linear_packed_sk_plain[%t12](%xs, %wsp, %bs, %as, %outs_p, %t12) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<12x16xbf16>, tensor<12x16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c192](%eps_f, %exps_p, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
+  check.expect.approximate actual(%outs_p) expected(%exps_p) atol(0.02) rtol(0.02) nan(different) : tensor<12x16xbf16>, tensor<12x16xbf16>
+  kernel.launch @test_cast_bf16[%c192](%as_f, %ios, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c192](%ecs_f, %exps_io, %c192) : [index](tensor<12x16xf32>, tensor<12x16xbf16>, index)
+  kernel.launch @test_linear_packed_sk_scaled[%t12](%xs, %wsp, %bs, %ios, %ios, %t12) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<12x16xbf16>, tensor<12x16xbf16>, index)
+  check.expect.approximate actual(%ios) expected(%exps_io) atol(0.02) rtol(0.02) nan(different) : tensor<12x16xbf16>, tensor<12x16xbf16>
+  // Also verify single-token packed vector fallback.
+  %x1_f = check.file.read.npy path("fixtures/linear_one_input.npy") : tensor<1x256xf32>
+  %w1_f = check.file.read.npy path("fixtures/linear_one_weight.npy") : tensor<16x256xf32>
+  %b1_f = check.file.read.npy path("fixtures/linear_one_bias.npy") : tensor<16xf32>
+  %a1_f = check.file.read.npy path("fixtures/linear_one_aux.npy") : tensor<1x16xf32>
+  %e1_f = check.file.read.npy path("fixtures/linear_one_expected_scaled.npy") : tensor<1x16xf32>
+  %x1 = check.generate.fill value(0.0) : tensor<1x256xbf16>
+  %w1 = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %w1p = check.generate.fill value(0.0) : tensor<16x256xbf16>
+  %b1 = check.generate.fill value(0.0) : tensor<16xbf16>
+  %a1 = check.generate.fill value(0.0) : tensor<1x16xbf16>
+  %o1 = check.generate.fill value(0.0) : tensor<1x16xbf16>
+  %exp1 = check.generate.fill value(0.0) : tensor<1x16xbf16>
+  %t1 = check.literal value(1) : index
+  %c256 = check.literal value(256) : index
+  kernel.launch @test_cast_bf16[%c256](%x1_f, %x1, %c256) : [index](tensor<1x256xf32>, tensor<1x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4096](%w1_f, %w1, %c4096) : [index](tensor<16x256xf32>, tensor<16x256xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16](%b1_f, %b1, %c16) : [index](tensor<16xf32>, tensor<16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16](%a1_f, %a1, %c16) : [index](tensor<1x16xf32>, tensor<1x16xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c4096](%w1, %w1p, %rows, %cols) : [index](tensor<16x256xbf16>, tensor<16x256xbf16>, index, index)
+  kernel.launch @test_linear_packed_sk_scaled[%t1](%x1, %w1p, %b1, %a1, %o1, %t1) : [index](tensor<1x256xbf16>, tensor<16x256xbf16>, tensor<16xbf16>, tensor<1x16xbf16>, tensor<1x16xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16](%e1_f, %exp1, %c16) : [index](tensor<1x16xf32>, tensor<1x16xbf16>, index)
+  check.expect.approximate actual(%o1) expected(%exp1) atol(0.02) rtol(0.02) nan(different) : tensor<1x16xbf16>, tensor<1x16xbf16>
+  check.return
+}
+
+check.case public @linear_packed_ldsA_numeric {
+  // Packed LDS-A path (70 > 64 tokens, plain + in-place scaled residual).
+  %x_f = check.file.read.npy path("fixtures/linear_nt2_input.npy") : tensor<70x64xf32>
+  %w_f = check.file.read.npy path("fixtures/linear_nt2_weight.npy") : tensor<32x64xf32>
+  %b_f = check.file.read.npy path("fixtures/linear_nt2_bias.npy") : tensor<32xf32>
+  %a_f = check.file.read.npy path("fixtures/linear_nt2_aux.npy") : tensor<70x32xf32>
+  %ep_f = check.file.read.npy path("fixtures/linear_nt2_expected_plain.npy") : tensor<70x32xf32>
+  %ec_f = check.file.read.npy path("fixtures/linear_nt2_expected_scaled.npy") : tensor<70x32xf32>
+  %x = check.generate.fill value(0.0) : tensor<70x64xbf16>
+  %w = check.generate.fill value(0.0) : tensor<32x64xbf16>
+  %wp = check.generate.fill value(0.0) : tensor<32x64xbf16>
+  %b = check.generate.fill value(0.0) : tensor<32xbf16>
+  %a = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %out_p = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %exp_p = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %io = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %exp_io = check.generate.fill value(0.0) : tensor<70x32xbf16>
+  %tokens = check.literal value(70) : index
+  %rows = check.literal value(32) : index
+  %cols = check.literal value(64) : index
+  %c4480 = check.literal value(4480) : index
+  %c2048 = check.literal value(2048) : index
+  %c32 = check.literal value(32) : index
+  %c2240 = check.literal value(2240) : index
+  kernel.launch @test_cast_bf16[%c4480](%x_f, %x, %c4480) : [index](tensor<70x64xf32>, tensor<70x64xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2048](%w_f, %w, %c2048) : [index](tensor<32x64xf32>, tensor<32x64xbf16>, index)
+  kernel.launch @test_cast_bf16[%c32](%b_f, %b, %c32) : [index](tensor<32xf32>, tensor<32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2240](%a_f, %a, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c2048](%w, %wp, %rows, %cols) : [index](tensor<32x64xbf16>, tensor<32x64xbf16>, index, index)
+  kernel.launch @test_linear_packed_lds32_plain[%tokens](%x, %wp, %b, %a, %out_p, %tokens) : [index](tensor<70x64xbf16>, tensor<32x64xbf16>, tensor<32xbf16>, tensor<70x32xbf16>, tensor<70x32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2240](%ep_f, %exp_p, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  check.expect.approximate actual(%out_p) expected(%exp_p) atol(0.02) rtol(0.02) nan(different) : tensor<70x32xbf16>, tensor<70x32xbf16>
+  kernel.launch @test_cast_bf16[%c2240](%a_f, %io, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2240](%ec_f, %exp_io, %c2240) : [index](tensor<70x32xf32>, tensor<70x32xbf16>, index)
+  kernel.launch @test_linear_packed_lds32_scaled[%tokens](%x, %wp, %b, %io, %io, %tokens) : [index](tensor<70x64xbf16>, tensor<32x64xbf16>, tensor<32xbf16>, tensor<70x32xbf16>, tensor<70x32xbf16>, index)
+  check.expect.approximate actual(%io) expected(%exp_io) atol(0.02) rtol(0.02) nan(different) : tensor<70x32xbf16>, tensor<70x32xbf16>
+  check.return
+}
+
+check.case public @linear_packed_lds64_numeric {
+  // Multi-N-block (N=128 => n_blk=0,1 for BN=64 and n_blk=0..3 for BN=32) and
+  // multi-K-step (K=128 => k_steps=2) for both PSEL=3 (wmma_packed_ldsA<64>)
+  // and PSEL=2 (wmma_packed_ldsA<32>) at 65 tokens (just above 64-token split-K
+  // cutoff), plain + in-place aux==output scaled residual.
+  %s1 = check.literal value(101) : i64
+  %s2 = check.literal value(202) : i64
+  %s3 = check.literal value(303) : i64
+  %s4 = check.literal value(404) : i64
+  %x_f = check.generate.random.uniform seed(%s1) range(-0.5 to 0.5) : tensor<65x128xf32>
+  %w_f = check.generate.random.uniform seed(%s2) range(-0.5 to 0.5) : tensor<128x128xf32>
+  %b_f = check.generate.random.uniform seed(%s3) range(-0.25 to 0.25) : tensor<128xf32>
+  %a_f = check.generate.random.uniform seed(%s4) range(-0.5 to 0.5) : tensor<65x128xf32>
+  %x = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %w = check.generate.fill value(0.0) : tensor<128x128xbf16>
+  %wp = check.generate.fill value(0.0) : tensor<128x128xbf16>
+  %b = check.generate.fill value(0.0) : tensor<128xbf16>
+  %a = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %ref_p = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %ref_s = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %out64_p = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %io64 = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %out32_p = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %io32 = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %t65 = check.literal value(65) : index
+  %c128 = check.literal value(128) : index
+  %c8320 = check.literal value(8320) : index
+  %c16384 = check.literal value(16384) : index
+  kernel.launch @test_cast_bf16[%c8320](%x_f, %x, %c8320) : [index](tensor<65x128xf32>, tensor<65x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16384](%w_f, %w, %c16384) : [index](tensor<128x128xf32>, tensor<128x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c128](%b_f, %b, %c128) : [index](tensor<128xf32>, tensor<128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8320](%a_f, %a, %c8320) : [index](tensor<65x128xf32>, tensor<65x128xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c16384](%w, %wp, %c128, %c128) : [index](tensor<128x128xbf16>, tensor<128x128xbf16>, index, index)
+  kernel.launch @test_linear_ref_128x128_plain[%t65](%x, %w, %b, %a, %ref_p, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t65](%x, %w, %b, %a, %ref_s, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_plain[%t65](%x, %wp, %b, %a, %out64_p, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  check.expect.approximate actual(%out64_p) expected(%ref_p) atol(0.02) rtol(0.02) nan(different) : tensor<65x128xbf16>, tensor<65x128xbf16>
+  kernel.launch @test_cast_bf16[%c8320](%a_f, %io64, %c8320) : [index](tensor<65x128xf32>, tensor<65x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t65](%x, %wp, %b, %io64, %io64, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  check.expect.approximate actual(%io64) expected(%ref_s) atol(0.02) rtol(0.02) nan(different) : tensor<65x128xbf16>, tensor<65x128xbf16>
+  kernel.launch @test_linear_packed_lds32_128x128_plain[%t65](%x, %wp, %b, %a, %out32_p, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  check.expect.approximate actual(%out32_p) expected(%ref_p) atol(0.02) rtol(0.02) nan(different) : tensor<65x128xbf16>, tensor<65x128xbf16>
+  kernel.launch @test_cast_bf16[%c8320](%a_f, %io32, %c8320) : [index](tensor<65x128xf32>, tensor<65x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds32_128x128_scaled[%t65](%x, %wp, %b, %io32, %io32, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  check.expect.approximate actual(%io32) expected(%ref_s) atol(0.02) rtol(0.02) nan(different) : tensor<65x128xbf16>, tensor<65x128xbf16>
+  check.return
+}
+
+check.case public @linear_packed_boundaries_numeric {
+  // Boundary token counts (1, 16, 17, 32, 33, 64, 65) with in-place residual
+  // aliasing (aux==output) on N=128, K=128 (multi-N-block, multi-K-step), plus
+  // defensive non-divisible-N (N=48, PSEL=3 -> split-K) and wmma_ok==0
+  // (N=16, K=32 -> linear_vec_packed_dynamic) fallback guards.
+  %sw = check.literal value(501) : i64
+  %sb = check.literal value(502) : i64
+  %w_f = check.generate.random.uniform seed(%sw) range(-0.5 to 0.5) : tensor<128x128xf32>
+  %b_f = check.generate.random.uniform seed(%sb) range(-0.25 to 0.25) : tensor<128xf32>
+  %w = check.generate.fill value(0.0) : tensor<128x128xbf16>
+  %wp = check.generate.fill value(0.0) : tensor<128x128xbf16>
+  %b = check.generate.fill value(0.0) : tensor<128xbf16>
+  %c128 = check.literal value(128) : index
+  %c16384 = check.literal value(16384) : index
+  kernel.launch @test_cast_bf16[%c16384](%w_f, %w, %c16384) : [index](tensor<128x128xf32>, tensor<128x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c128](%b_f, %b, %c128) : [index](tensor<128xf32>, tensor<128xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c16384](%w, %wp, %c128, %c128) : [index](tensor<128x128xbf16>, tensor<128x128xbf16>, index, index)
+
+  // T = 1 (packed vector fallback)
+  %s1x = check.literal value(601) : i64
+  %s1a = check.literal value(602) : i64
+  %x1_f = check.generate.random.uniform seed(%s1x) range(-0.5 to 0.5) : tensor<1x128xf32>
+  %a1_f = check.generate.random.uniform seed(%s1a) range(-0.5 to 0.5) : tensor<1x128xf32>
+  %x1 = check.generate.fill value(0.0) : tensor<1x128xbf16>
+  %a1 = check.generate.fill value(0.0) : tensor<1x128xbf16>
+  %ref1 = check.generate.fill value(0.0) : tensor<1x128xbf16>
+  %io1 = check.generate.fill value(0.0) : tensor<1x128xbf16>
+  %t1 = check.literal value(1) : index
+  kernel.launch @test_cast_bf16[%c128](%x1_f, %x1, %c128) : [index](tensor<1x128xf32>, tensor<1x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c128](%a1_f, %a1, %c128) : [index](tensor<1x128xf32>, tensor<1x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c128](%a1_f, %io1, %c128) : [index](tensor<1x128xf32>, tensor<1x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t1](%x1, %w, %b, %a1, %ref1, %t1) : [index](tensor<1x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<1x128xbf16>, tensor<1x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t1](%x1, %wp, %b, %io1, %io1, %t1) : [index](tensor<1x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<1x128xbf16>, tensor<1x128xbf16>, index)
+  check.expect.approximate actual(%io1) expected(%ref1) atol(0.02) rtol(0.02) nan(different) : tensor<1x128xbf16>, tensor<1x128xbf16>
+
+  // T = 16 (splitk<1, 4> exact boundary)
+  %s16x = check.literal value(616) : i64
+  %s16a = check.literal value(617) : i64
+  %x16_f = check.generate.random.uniform seed(%s16x) range(-0.5 to 0.5) : tensor<16x128xf32>
+  %a16_f = check.generate.random.uniform seed(%s16a) range(-0.5 to 0.5) : tensor<16x128xf32>
+  %x16 = check.generate.fill value(0.0) : tensor<16x128xbf16>
+  %a16 = check.generate.fill value(0.0) : tensor<16x128xbf16>
+  %ref16 = check.generate.fill value(0.0) : tensor<16x128xbf16>
+  %io16 = check.generate.fill value(0.0) : tensor<16x128xbf16>
+  %t16 = check.literal value(16) : index
+  %c2048 = check.literal value(2048) : index
+  kernel.launch @test_cast_bf16[%c2048](%x16_f, %x16, %c2048) : [index](tensor<16x128xf32>, tensor<16x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2048](%a16_f, %a16, %c2048) : [index](tensor<16x128xf32>, tensor<16x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2048](%a16_f, %io16, %c2048) : [index](tensor<16x128xf32>, tensor<16x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t16](%x16, %w, %b, %a16, %ref16, %t16) : [index](tensor<16x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<16x128xbf16>, tensor<16x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t16](%x16, %wp, %b, %io16, %io16, %t16) : [index](tensor<16x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<16x128xbf16>, tensor<16x128xbf16>, index)
+  check.expect.approximate actual(%io16) expected(%ref16) atol(0.02) rtol(0.02) nan(different) : tensor<16x128xbf16>, tensor<16x128xbf16>
+
+  // T = 17 (splitk<2, 4> lower boundary with 1-row tail)
+  %s17x = check.literal value(618) : i64
+  %s17a = check.literal value(619) : i64
+  %x17_f = check.generate.random.uniform seed(%s17x) range(-0.5 to 0.5) : tensor<17x128xf32>
+  %a17_f = check.generate.random.uniform seed(%s17a) range(-0.5 to 0.5) : tensor<17x128xf32>
+  %x17 = check.generate.fill value(0.0) : tensor<17x128xbf16>
+  %a17 = check.generate.fill value(0.0) : tensor<17x128xbf16>
+  %ref17 = check.generate.fill value(0.0) : tensor<17x128xbf16>
+  %io17 = check.generate.fill value(0.0) : tensor<17x128xbf16>
+  %t17 = check.literal value(17) : index
+  %c2176 = check.literal value(2176) : index
+  kernel.launch @test_cast_bf16[%c2176](%x17_f, %x17, %c2176) : [index](tensor<17x128xf32>, tensor<17x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2176](%a17_f, %a17, %c2176) : [index](tensor<17x128xf32>, tensor<17x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c2176](%a17_f, %io17, %c2176) : [index](tensor<17x128xf32>, tensor<17x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t17](%x17, %w, %b, %a17, %ref17, %t17) : [index](tensor<17x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<17x128xbf16>, tensor<17x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t17](%x17, %wp, %b, %io17, %io17, %t17) : [index](tensor<17x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<17x128xbf16>, tensor<17x128xbf16>, index)
+  check.expect.approximate actual(%io17) expected(%ref17) atol(0.02) rtol(0.02) nan(different) : tensor<17x128xbf16>, tensor<17x128xbf16>
+
+  // T = 32 (splitk<2, 4> exact upper boundary)
+  %s32x = check.literal value(632) : i64
+  %s32a = check.literal value(633) : i64
+  %x32_f = check.generate.random.uniform seed(%s32x) range(-0.5 to 0.5) : tensor<32x128xf32>
+  %a32_f = check.generate.random.uniform seed(%s32a) range(-0.5 to 0.5) : tensor<32x128xf32>
+  %x32 = check.generate.fill value(0.0) : tensor<32x128xbf16>
+  %a32 = check.generate.fill value(0.0) : tensor<32x128xbf16>
+  %ref32 = check.generate.fill value(0.0) : tensor<32x128xbf16>
+  %io32 = check.generate.fill value(0.0) : tensor<32x128xbf16>
+  %t32 = check.literal value(32) : index
+  %c4096 = check.literal value(4096) : index
+  kernel.launch @test_cast_bf16[%c4096](%x32_f, %x32, %c4096) : [index](tensor<32x128xf32>, tensor<32x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4096](%a32_f, %a32, %c4096) : [index](tensor<32x128xf32>, tensor<32x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4096](%a32_f, %io32, %c4096) : [index](tensor<32x128xf32>, tensor<32x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t32](%x32, %w, %b, %a32, %ref32, %t32) : [index](tensor<32x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<32x128xbf16>, tensor<32x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t32](%x32, %wp, %b, %io32, %io32, %t32) : [index](tensor<32x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<32x128xbf16>, tensor<32x128xbf16>, index)
+  check.expect.approximate actual(%io32) expected(%ref32) atol(0.02) rtol(0.02) nan(different) : tensor<32x128xbf16>, tensor<32x128xbf16>
+
+  // T = 33 (splitk<3, 4> lower boundary with 1-row tail)
+  %s33x = check.literal value(634) : i64
+  %s33a = check.literal value(635) : i64
+  %x33_f = check.generate.random.uniform seed(%s33x) range(-0.5 to 0.5) : tensor<33x128xf32>
+  %a33_f = check.generate.random.uniform seed(%s33a) range(-0.5 to 0.5) : tensor<33x128xf32>
+  %x33 = check.generate.fill value(0.0) : tensor<33x128xbf16>
+  %a33 = check.generate.fill value(0.0) : tensor<33x128xbf16>
+  %ref33 = check.generate.fill value(0.0) : tensor<33x128xbf16>
+  %io33 = check.generate.fill value(0.0) : tensor<33x128xbf16>
+  %t33 = check.literal value(33) : index
+  %c4224 = check.literal value(4224) : index
+  kernel.launch @test_cast_bf16[%c4224](%x33_f, %x33, %c4224) : [index](tensor<33x128xf32>, tensor<33x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4224](%a33_f, %a33, %c4224) : [index](tensor<33x128xf32>, tensor<33x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c4224](%a33_f, %io33, %c4224) : [index](tensor<33x128xf32>, tensor<33x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t33](%x33, %w, %b, %a33, %ref33, %t33) : [index](tensor<33x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<33x128xbf16>, tensor<33x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t33](%x33, %wp, %b, %io33, %io33, %t33) : [index](tensor<33x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<33x128xbf16>, tensor<33x128xbf16>, index)
+  check.expect.approximate actual(%io33) expected(%ref33) atol(0.02) rtol(0.02) nan(different) : tensor<33x128xbf16>, tensor<33x128xbf16>
+
+  // T = 48 (splitk<3, 4> exact upper boundary)
+  %s48x = check.literal value(648) : i64
+  %s48at = check.literal value(649) : i64
+  %x48_f = check.generate.random.uniform seed(%s48x) range(-0.5 to 0.5) : tensor<48x128xf32>
+  %a48t_f = check.generate.random.uniform seed(%s48at) range(-0.5 to 0.5) : tensor<48x128xf32>
+  %x48 = check.generate.fill value(0.0) : tensor<48x128xbf16>
+  %a48t = check.generate.fill value(0.0) : tensor<48x128xbf16>
+  %ref48t = check.generate.fill value(0.0) : tensor<48x128xbf16>
+  %io48t = check.generate.fill value(0.0) : tensor<48x128xbf16>
+  %t48 = check.literal value(48) : index
+  %c6144t = check.literal value(6144) : index
+  kernel.launch @test_cast_bf16[%c6144t](%x48_f, %x48, %c6144t) : [index](tensor<48x128xf32>, tensor<48x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c6144t](%a48t_f, %a48t, %c6144t) : [index](tensor<48x128xf32>, tensor<48x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c6144t](%a48t_f, %io48t, %c6144t) : [index](tensor<48x128xf32>, tensor<48x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t48](%x48, %w, %b, %a48t, %ref48t, %t48) : [index](tensor<48x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<48x128xbf16>, tensor<48x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t48](%x48, %wp, %b, %io48t, %io48t, %t48) : [index](tensor<48x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<48x128xbf16>, tensor<48x128xbf16>, index)
+  check.expect.approximate actual(%io48t) expected(%ref48t) atol(0.02) rtol(0.02) nan(different) : tensor<48x128xbf16>, tensor<48x128xbf16>
+
+  // T = 49 (splitk<4, 4> lower boundary with 1-row tail)
+  %s49x = check.literal value(650) : i64
+  %s49a = check.literal value(651) : i64
+  %x49_f = check.generate.random.uniform seed(%s49x) range(-0.5 to 0.5) : tensor<49x128xf32>
+  %a49_f = check.generate.random.uniform seed(%s49a) range(-0.5 to 0.5) : tensor<49x128xf32>
+  %x49 = check.generate.fill value(0.0) : tensor<49x128xbf16>
+  %a49 = check.generate.fill value(0.0) : tensor<49x128xbf16>
+  %ref49 = check.generate.fill value(0.0) : tensor<49x128xbf16>
+  %io49 = check.generate.fill value(0.0) : tensor<49x128xbf16>
+  %t49 = check.literal value(49) : index
+  %c6272 = check.literal value(6272) : index
+  kernel.launch @test_cast_bf16[%c6272](%x49_f, %x49, %c6272) : [index](tensor<49x128xf32>, tensor<49x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c6272](%a49_f, %a49, %c6272) : [index](tensor<49x128xf32>, tensor<49x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c6272](%a49_f, %io49, %c6272) : [index](tensor<49x128xf32>, tensor<49x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t49](%x49, %w, %b, %a49, %ref49, %t49) : [index](tensor<49x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<49x128xbf16>, tensor<49x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t49](%x49, %wp, %b, %io49, %io49, %t49) : [index](tensor<49x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<49x128xbf16>, tensor<49x128xbf16>, index)
+  check.expect.approximate actual(%io49) expected(%ref49) atol(0.02) rtol(0.02) nan(different) : tensor<49x128xbf16>, tensor<49x128xbf16>
+
+  // T = 64 (splitk<4, 4> exact upper boundary)
+  %s64x = check.literal value(664) : i64
+  %s64a = check.literal value(665) : i64
+  %x64_f = check.generate.random.uniform seed(%s64x) range(-0.5 to 0.5) : tensor<64x128xf32>
+  %a64_f = check.generate.random.uniform seed(%s64a) range(-0.5 to 0.5) : tensor<64x128xf32>
+  %x64 = check.generate.fill value(0.0) : tensor<64x128xbf16>
+  %a64 = check.generate.fill value(0.0) : tensor<64x128xbf16>
+  %ref64 = check.generate.fill value(0.0) : tensor<64x128xbf16>
+  %io64 = check.generate.fill value(0.0) : tensor<64x128xbf16>
+  %t64 = check.literal value(64) : index
+  %c8192 = check.literal value(8192) : index
+  kernel.launch @test_cast_bf16[%c8192](%x64_f, %x64, %c8192) : [index](tensor<64x128xf32>, tensor<64x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8192](%a64_f, %a64, %c8192) : [index](tensor<64x128xf32>, tensor<64x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8192](%a64_f, %io64, %c8192) : [index](tensor<64x128xf32>, tensor<64x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t64](%x64, %w, %b, %a64, %ref64, %t64) : [index](tensor<64x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<64x128xbf16>, tensor<64x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t64](%x64, %wp, %b, %io64, %io64, %t64) : [index](tensor<64x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<64x128xbf16>, tensor<64x128xbf16>, index)
+  check.expect.approximate actual(%io64) expected(%ref64) atol(0.02) rtol(0.02) nan(different) : tensor<64x128xbf16>, tensor<64x128xbf16>
+
+  // T = 65 (ldsA<64> lower boundary with 1-row tail) + N=48 non-divisible-by-64 fallback
+  %s65x = check.literal value(666) : i64
+  %s65a = check.literal value(667) : i64
+  %x65_f = check.generate.random.uniform seed(%s65x) range(-0.5 to 0.5) : tensor<65x128xf32>
+  %a65_f = check.generate.random.uniform seed(%s65a) range(-0.5 to 0.5) : tensor<65x128xf32>
+  %x65 = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %a65 = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %ref65 = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %io65 = check.generate.fill value(0.0) : tensor<65x128xbf16>
+  %t65 = check.literal value(65) : index
+  %c8320 = check.literal value(8320) : index
+  kernel.launch @test_cast_bf16[%c8320](%x65_f, %x65, %c8320) : [index](tensor<65x128xf32>, tensor<65x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8320](%a65_f, %a65, %c8320) : [index](tensor<65x128xf32>, tensor<65x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c8320](%a65_f, %io65, %c8320) : [index](tensor<65x128xf32>, tensor<65x128xbf16>, index)
+  kernel.launch @test_linear_ref_128x128_scaled[%t65](%x65, %w, %b, %a65, %ref65, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_128x128_scaled[%t65](%x65, %wp, %b, %io65, %io65, %t65) : [index](tensor<65x128xbf16>, tensor<128x128xbf16>, tensor<128xbf16>, tensor<65x128xbf16>, tensor<65x128xbf16>, index)
+  check.expect.approximate actual(%io65) expected(%ref65) atol(0.02) rtol(0.02) nan(different) : tensor<65x128xbf16>, tensor<65x128xbf16>
+
+  // Defensive guard: PSEL=3 with N=48 (not divisible by 64) at T=65 falls back
+  // cleanly to wmma_packed_splitk<4, 4> with in-place aux==output alias.
+  %s48w = check.literal value(748) : i64
+  %s48b = check.literal value(749) : i64
+  %s48a = check.literal value(750) : i64
+  %w48_f = check.generate.random.uniform seed(%s48w) range(-0.5 to 0.5) : tensor<48x128xf32>
+  %b48_f = check.generate.random.uniform seed(%s48b) range(-0.25 to 0.25) : tensor<48xf32>
+  %a48_f = check.generate.random.uniform seed(%s48a) range(-0.5 to 0.5) : tensor<65x48xf32>
+  %w48 = check.generate.fill value(0.0) : tensor<48x128xbf16>
+  %w48p = check.generate.fill value(0.0) : tensor<48x128xbf16>
+  %b48 = check.generate.fill value(0.0) : tensor<48xbf16>
+  %a48 = check.generate.fill value(0.0) : tensor<65x48xbf16>
+  %ref48 = check.generate.fill value(0.0) : tensor<65x48xbf16>
+  %io48 = check.generate.fill value(0.0) : tensor<65x48xbf16>
+  %c48 = check.literal value(48) : index
+  %c6144 = check.literal value(6144) : index
+  %c3120 = check.literal value(3120) : index
+  kernel.launch @test_cast_bf16[%c6144](%w48_f, %w48, %c6144) : [index](tensor<48x128xf32>, tensor<48x128xbf16>, index)
+  kernel.launch @test_cast_bf16[%c48](%b48_f, %b48, %c48) : [index](tensor<48xf32>, tensor<48xbf16>, index)
+  kernel.launch @test_cast_bf16[%c3120](%a48_f, %a48, %c3120) : [index](tensor<65x48xf32>, tensor<65x48xbf16>, index)
+  kernel.launch @test_cast_bf16[%c3120](%a48_f, %io48, %c3120) : [index](tensor<65x48xf32>, tensor<65x48xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c6144](%w48, %w48p, %c48, %c128) : [index](tensor<48x128xbf16>, tensor<48x128xbf16>, index, index)
+  kernel.launch @test_linear_ref_48x128_scaled[%t65](%x65, %w48, %b48, %a48, %ref48, %t65) : [index](tensor<65x128xbf16>, tensor<48x128xbf16>, tensor<48xbf16>, tensor<65x48xbf16>, tensor<65x48xbf16>, index)
+  kernel.launch @test_linear_packed_lds64_nondiv_scaled[%t65](%x65, %w48p, %b48, %io48, %io48, %t65) : [index](tensor<65x128xbf16>, tensor<48x128xbf16>, tensor<48xbf16>, tensor<65x48xbf16>, tensor<65x48xbf16>, index)
+  check.expect.approximate actual(%io48) expected(%ref48) atol(0.02) rtol(0.02) nan(different) : tensor<65x48xbf16>, tensor<65x48xbf16>
+  // Defensive guard: PSEL=2 with N=48 (not divisible by 32) at T=65 falls back
+  // cleanly to wmma_packed_splitk<4, 4> with in-place aux==output alias.
+  %io48_32 = check.generate.fill value(0.0) : tensor<65x48xbf16>
+  kernel.launch @test_cast_bf16[%c3120](%a48_f, %io48_32, %c3120) : [index](tensor<65x48xf32>, tensor<65x48xbf16>, index)
+  kernel.launch @test_linear_packed_lds32_nondiv_scaled[%t65](%x65, %w48p, %b48, %io48_32, %io48_32, %t65) : [index](tensor<65x128xbf16>, tensor<48x128xbf16>, tensor<48xbf16>, tensor<65x48xbf16>, tensor<65x48xbf16>, index)
+  check.expect.approximate actual(%io48_32) expected(%ref48) atol(0.02) rtol(0.02) nan(different) : tensor<65x48xbf16>, tensor<65x48xbf16>
+
+  // Defensive guard: wmma_ok==0 (N=16, K=32, PSEL=1) falls back cleanly to
+  // linear_vec_packed_dynamic instead of invoking split-K WMMA.
+  %s32w = check.literal value(816) : i64
+  %s32b = check.literal value(817) : i64
+  %s32in = check.literal value(818) : i64
+  %xnw_f = check.generate.random.uniform seed(%s32in) range(-0.5 to 0.5) : tensor<16x32xf32>
+  %wnw_f = check.generate.random.uniform seed(%s32w) range(-0.5 to 0.5) : tensor<16x32xf32>
+  %bnw_f = check.generate.random.uniform seed(%s32b) range(-0.25 to 0.25) : tensor<16xf32>
+  %xnw = check.generate.fill value(0.0) : tensor<16x32xbf16>
+  %wnw = check.generate.fill value(0.0) : tensor<16x32xbf16>
+  %wnwp = check.generate.fill value(0.0) : tensor<16x32xbf16>
+  %bnw = check.generate.fill value(0.0) : tensor<16xbf16>
+  %anw = check.generate.fill value(0.0) : tensor<16x16xbf16>
+  %refnw = check.generate.fill value(0.0) : tensor<16x16xbf16>
+  %outnw = check.generate.fill value(0.0) : tensor<16x16xbf16>
+  %c16 = check.literal value(16) : index
+  %c32 = check.literal value(32) : index
+  %c512 = check.literal value(512) : index
+  kernel.launch @test_cast_bf16[%c512](%xnw_f, %xnw, %c512) : [index](tensor<16x32xf32>, tensor<16x32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c512](%wnw_f, %wnw, %c512) : [index](tensor<16x32xf32>, tensor<16x32xbf16>, index)
+  kernel.launch @test_cast_bf16[%c16](%bnw_f, %bnw, %c16) : [index](tensor<16xf32>, tensor<16xbf16>, index)
+  kernel.launch @test_pack_nk16x16[%c512](%wnw, %wnwp, %c16, %c32) : [index](tensor<16x32xbf16>, tensor<16x32xbf16>, index, index)
+  kernel.launch @test_linear_ref_16x32_plain[%t16](%xnw, %wnw, %bnw, %anw, %refnw, %t16) : [index](tensor<16x32xbf16>, tensor<16x32xbf16>, tensor<16xbf16>, tensor<16x16xbf16>, tensor<16x16xbf16>, index)
+  kernel.launch @test_linear_packed_nowmma_plain[%t16](%xnw, %wnwp, %bnw, %anw, %outnw, %t16) : [index](tensor<16x32xbf16>, tensor<16x32xbf16>, tensor<16xbf16>, tensor<16x16xbf16>, tensor<16x16xbf16>, index)
+  check.expect.approximate actual(%outnw) expected(%refnw) atol(0.02) rtol(0.02) nan(different) : tensor<16x16xbf16>, tensor<16x16xbf16>
+  check.return
+}
+
+check.case public @linear_unpacked_odd_rows_numeric {
+  // Unpacked linear_body with non-16-aligned rows (rows=17, cols=64): wmma_ok
+  // is false, routing cleanly to linear_vec_dynamic (cols % 8 == 0) on both
+  // gfx11 and x86:avx2, verified against independent scalar F32 reference for
+  // both multi-token (T=20) and single-token (T=1) with in-place aux==output.
+  %sx = check.literal value(901) : i64
+  %sw = check.literal value(902) : i64
+  %sb = check.literal value(903) : i64
+  %sa = check.literal value(904) : i64
+  %x_f = check.generate.random.uniform seed(%sx) range(-0.5 to 0.5) : tensor<20x64xf32>
+  %w_f = check.generate.random.uniform seed(%sw) range(-0.5 to 0.5) : tensor<17x64xf32>
+  %b_f = check.generate.random.uniform seed(%sb) range(-0.25 to 0.25) : tensor<17xf32>
+  %a_f = check.generate.random.uniform seed(%sa) range(-0.5 to 0.5) : tensor<20x17xf32>
+  %x = check.generate.fill value(0.0) : tensor<20x64xbf16>
+  %w = check.generate.fill value(0.0) : tensor<17x64xbf16>
+  %b = check.generate.fill value(0.0) : tensor<17xbf16>
+  %a = check.generate.fill value(0.0) : tensor<20x17xbf16>
+  %ref = check.generate.fill value(0.0) : tensor<20x17xbf16>
+  %io = check.generate.fill value(0.0) : tensor<20x17xbf16>
+  %t20 = check.literal value(20) : index
+  %c1280 = check.literal value(1280) : index
+  %c1088 = check.literal value(1088) : index
+  %c17 = check.literal value(17) : index
+  %c340 = check.literal value(340) : index
+  kernel.launch @test_cast_bf16[%c1280](%x_f, %x, %c1280) : [index](tensor<20x64xf32>, tensor<20x64xbf16>, index)
+  kernel.launch @test_cast_bf16[%c1088](%w_f, %w, %c1088) : [index](tensor<17x64xf32>, tensor<17x64xbf16>, index)
+  kernel.launch @test_cast_bf16[%c17](%b_f, %b, %c17) : [index](tensor<17xf32>, tensor<17xbf16>, index)
+  kernel.launch @test_cast_bf16[%c340](%a_f, %a, %c340) : [index](tensor<20x17xf32>, tensor<20x17xbf16>, index)
+  kernel.launch @test_cast_bf16[%c340](%a_f, %io, %c340) : [index](tensor<20x17xf32>, tensor<20x17xbf16>, index)
+  kernel.launch @test_linear_scalar_ref_17x64_scaled[%t20](%x, %w, %b, %a, %ref, %t20) : [index](tensor<20x64xbf16>, tensor<17x64xbf16>, tensor<17xbf16>, tensor<20x17xbf16>, tensor<20x17xbf16>, index)
+  kernel.launch @test_linear_unpacked_odd_rows_scaled[%t20](%x, %w, %b, %io, %io, %t20) : [index](tensor<20x64xbf16>, tensor<17x64xbf16>, tensor<17xbf16>, tensor<20x17xbf16>, tensor<20x17xbf16>, index)
+  check.expect.approximate actual(%io) expected(%ref) atol(0.02) rtol(0.02) nan(different) : tensor<20x17xbf16>, tensor<20x17xbf16>
   check.return
 }
 

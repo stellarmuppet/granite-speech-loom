@@ -704,3 +704,24 @@ void granite_finalize(
   loom::kernel::launch<granite_cmd_finalize_marker>(
       work, loom::command::base(marker_b), loom::buffer::cast<int>(output));
 }
+
+// --- Load-time BF16 weight packing command programs ----------------------
+//
+// Invoked once per linear weight tensor at model load time via weights.loom.
+// Reorders canonical [N, K] row-major BF16 weights into [N/16, K/16, 16, 16]
+// tile-major BF16 with identical byte size and zero global scratch.
+
+#define GRANITE_DEFINE_PACK_CMD(CMD_NAME, KERNEL_NAME)                        \
+  [[loom::command_program, loom::symbol(#CMD_NAME)]]                          \
+  void CMD_NAME([[loom::launch]] loom::type::buffer<BFloat> output,           \
+                loom::type::buffer<const BFloat> input) {                     \
+    loom::kernel::launch<KERNEL_NAME>(output, input);                         \
+  }
+
+GRANITE_DEFINE_PACK_CMD(granite_pack_1024x320, granite_pack_kernel_1024x320)
+GRANITE_DEFINE_PACK_CMD(granite_pack_4096x1024, granite_pack_kernel_4096x1024)
+GRANITE_DEFINE_PACK_CMD(granite_pack_1024x4096, granite_pack_kernel_1024x4096)
+GRANITE_DEFINE_PACK_CMD(granite_pack_1024x1024, granite_pack_kernel_1024x1024)
+GRANITE_DEFINE_PACK_CMD(granite_pack_1024x2048, granite_pack_kernel_1024x2048)
+GRANITE_DEFINE_PACK_CMD(granite_pack_16384x1024, granite_pack_kernel_16384x1024)
+GRANITE_DEFINE_PACK_CMD(granite_pack_1024x16384, granite_pack_kernel_1024x16384)
